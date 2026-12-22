@@ -1,0 +1,13 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: [bug]
+body:
+  - type: textarea
+    attributes: { label: What happened, description: "What you did, what you expected, and what you got instead. Remove codes and private file names from any output." }
+    validations: { required: true }
+  - type: input
+    attributes: { label: Both computers, placeholder: "macOS 26 on Apple Silicon to Ubuntu 24.04 on x86-64" }
+    validations: { required: true }
+  - type: input
+    attributes: { label: Programs, description: "The window, transfuse, or another wormhole client on each side, and the commit or version." }
+    validations: { required: true }
