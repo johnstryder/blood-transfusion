@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 60
     env: { GH_TOKEN: "${{ github.token }}" }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: sh .github/install-blood.sh
       - run: blood pkg fetch && blood build transfusion.main -o transfuse
       - run: cargo build --release --locked
@@ -25,7 +25,7 @@ jobs:
           mkdir "$out" && cp transfuse LICENSE README.md "$out/"
           if [ "$RUNNER_OS" = macOS ]; then sh app/bundle.sh "$out"; else cp app/target/release/blood-transfusion "$out/"; fi
           tar -czf "$out.tar.gz" "$out"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: "${{ matrix.name }}", path: "*.tar.gz" }
 
   publish:
@@ -35,6 +35,6 @@ jobs:
     permissions: { contents: write }
     env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with: { merge-multiple: true }
       - run: sha256sum *.tar.gz > SHA256SUMS.txt && gh release create "$GITHUB_REF_NAME" *.tar.gz SHA256SUMS.txt --title "$GITHUB_REF_NAME" --generate-notes

@@ -105,11 +105,13 @@ pub fn World.start(mut w: World, program: str, args: Vec<str>, folder: str) -> u
 /// Kills a program, as if the power went.
 pub fn World.kill(mut w: World, i: u64) needs { Everything } { abort(w.programs[i].take()) }
 
-/// What program `i` says on standard error, or output if `out`, up to and including `word`.
-pub fn World.hear(mut w: World, i: u64, out: bool, word: str, seconds: u64) -> str needs { Everything } {
+/// What program `i` says on standard error, or output if `out`, up to and including `word`, or until
+/// it stops talking if there is none.
+pub fn World.hear(mut w: World, i: u64, out: bool, word: Option<str>, seconds: u64) -> str needs { Everything } {
     let said = std.bytes.Bytes.new()
     let deadline = std.sys.Clock.now() + seconds * 1000 * MS
-    while !std.text.from_utf8_lossy(said).contains(word) && std.sys.Clock.now() < deadline {
+    while std.sys.Clock.now() < deadline {
+        if word is .Some(wanted) && std.text.from_utf8_lossy(said).contains(wanted) { break }
         let child = w.programs[i].take()
         let more: u64 = 0
         if move child is .Some(c) {
