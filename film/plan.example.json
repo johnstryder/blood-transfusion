@@ -1,0 +1,15 @@
+{
+  "names": ["Mac", "Linux"],
+  "clips": [
+    {"file": "mac.mov", "start": 0.0, "crop": [60, 80, 560, 470]},
+    {"file": "linux.mkv", "start": 0.0}
+  ],
+  "pieces": [
+    {"from": 3, "to": 9, "say": "Drop a file."},
+    {"from": 9, "to": 14, "say": "Tell them the code."},
+    {"from": 14, "to": 20, "say": "They see what it is first."},
+    {"from": 20, "to": 30, "say": "Encrypted, end to end."},
+    {"from": 30, "to": 34, "say": "It arrived intact."}
+  ],
+  "end": {"seconds": 4, "lines": ["Written in Blood", "github.com/robzilla1738/blood-transfusion"]}
+}
