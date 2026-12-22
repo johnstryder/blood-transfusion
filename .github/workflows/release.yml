@@ -15,9 +15,9 @@ jobs:
     timeout-minutes: 60
     env: { GH_TOKEN: "${{ github.token }}" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sh .github/install-blood.sh
-      - run: blood build transfusion.main -o transfuse
+      - run: blood pkg fetch && blood build transfusion.main -o transfuse
       - run: cargo build --release --locked
         working-directory: app
       - run: |

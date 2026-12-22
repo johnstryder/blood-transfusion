@@ -39,6 +39,7 @@ The other person doesn't need this program. It speaks the
 Install Blood 0.0.19 (it needs Clang 16 or later), then:
 
 ```
+blood pkg fetch
 blood build transfusion.main -o transfuse
 ```
 

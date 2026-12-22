@@ -14,9 +14,9 @@ jobs:
     timeout-minutes: 30
     env: { GH_TOKEN: "${{ github.token }}" }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: sh .github/install-blood.sh
-      - run: blood check && blood test
+      - run: blood pkg fetch && blood check && blood test
       - run: blood build transfusion.main -o transfuse && blood build e2e.main -o transfuse-e2e
       - run: pipx install magic-wormhole==0.21.1
       - run: ./transfuse-e2e run ./transfuse --wormhole "$(command -v wormhole)"
@@ -31,7 +31,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with: { name: "transfuse-${{ matrix.os }}" }
       - run: chmod +x transfuse transfuse-e2e
@@ -51,7 +51,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with: { name: "transfuse-${{ matrix.os }}" }
       - run: chmod +x transfuse && pipx install magic-wormhole==0.21.1
