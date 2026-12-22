@@ -1,0 +1,5 @@
+namespace transfusion
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Stop } {
+    try { std.sys.Random.bytes(n)? } catch { e => fail stop(.File, "This computer has no random numbers to give: ${e.message()}") }
+}

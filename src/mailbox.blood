@@ -1,0 +1,343 @@
+/// The mailbox: a small WebSocket server where two computers that share a code find each other and
+/// swap a handful of encrypted messages. The file itself never goes through it.
+///
+/// A dropped connection is not the end of a transfer. The server keeps every message until the
+/// mailbox closes, so this reconnects, asks for the same mailbox again and resends whatever the
+/// server had not echoed back.
+namespace transfusion.mailbox
+
+/// The application every `wormhole send` client uses, which is what lets them talk to this one.
+pub const APP_ID: str = "lothar.com/wormhole/text-or-file-xfer"
+
+priv const SECOND: u64 = 1_000_000_000
+/// How long one request to the server may take.
+priv const REPLY_NS: u64 = 30_000_000_000
+/// Reconnection attempts before giving up, a little over five minutes of waiting in all.
+priv const RETRIES: u64 = 14
+
+pub struct Message {
+    pub phase: str,
+    pub side: str,
+    pub body: Vec<u8>,
+}
+
+priv struct Unsent { phase: str, body: str }
+
+pub linear struct Mailbox {
+    priv url: str,
+    priv proxy: Option<str>,
+    priv side: str,
+    priv conn: Option<http.WsConn>,
+    priv nameplate: Option<str>,
+    /// Whether the server still holds the nameplate for us, so a reconnect must claim it again.
+    priv holding: bool,
+    priv mailbox: Option<str>,
+    priv outbox: Vec<Unsent>,
+    priv inbox: Vec<Message>,
+    priv seen: Vec<str>,
+    priv notice: Option<str>,
+    /// `closed` arrived.
+    priv done: bool,
+}
+
+/// A connection problem, worth retrying; anything the server says on purpose is a `Stop` instead.
+pub struct Dropped { pub why: str }
+
+/// Connects to the server at `url`, through the HTTP proxy at `proxy` when there is one.
+pub fn Mailbox.open(url: str, proxy: Option<str>) -> Mailbox
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    let side = std.enc.hex_str(transfusion.random_bytes(5)?)
+    let conn = try { dial(url, proxy)? } catch {
+        Dropped { why } => fail transfusion.stop(.Network, "Cannot reach the mailbox server at ${url}: $why"),
+    }
+    let m = Mailbox {
+        url: url.clone(), proxy: proxy.clone(), side, conn: .Some(conn), nameplate: .None, holding: false, mailbox: .None,
+        outbox: [], inbox: [], seen: [], notice: .None, done: false,
+    }
+    errdefer m.hang_up()
+    let bind = bind_text(m.side)
+    m.tell(bind)?
+    m
+}
+
+pub fn Mailbox.side(m: Mailbox) -> str { m.side.clone() }
+
+/// The server's message of the day, once.
+pub fn Mailbox.take_notice(mut m: Mailbox) -> Option<str> { m.notice.take() }
+
+/// Asks the server for a free number.
+pub fn Mailbox.allocate(mut m: Mailbox) -> str
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    m.tell("{\"type\":\"allocate\"}")?
+    let deadline = std.sys.Clock.now() + REPLY_NS
+    loop {
+        if m.nameplate is .Some(n) { return n.clone() }
+        if !m.pump(deadline)? { fail transfusion.stop(.Network, "The mailbox server did not answer in time.") }
+    }
+}
+
+/// Claims number `nameplate` and opens the mailbox behind it.
+pub fn Mailbox.join(mut m: Mailbox, nameplate: str)
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    m.nameplate = .Some(nameplate.clone())
+    m.holding = true
+    m.tell(claim_text(nameplate))?
+    let deadline = std.sys.Clock.now() + REPLY_NS
+    while m.mailbox is .None {
+        if !m.pump(deadline)? { fail transfusion.stop(.Network, "The mailbox server did not answer in time.") }
+    }
+}
+
+/// Adds a message. It is delivered even if the connection drops first.
+pub fn Mailbox.post(mut m: Mailbox, phase: str, body: [u8])
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    let hex = std.enc.hex_str(body)
+    let text = add_text(phase, hex)
+    m.outbox.push(Unsent { phase: phase.clone(), body: hex })
+    m.tell(text)?
+}
+
+/// The other side's message for `phase`, or nothing by `deadline`.
+pub fn Mailbox.wait_for(mut m: Mailbox, phase: str, deadline: u64) -> Option<Message>
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    loop {
+        for i in 0..m.inbox.len() {
+            if m.inbox[i].phase == phase { return (try m.inbox.remove(i)).ok() }
+        }
+        if !m.pump(deadline)? { return .None }
+    }
+}
+
+/// Gives the number back once both sides have met, so nobody else can walk in on it.
+pub fn Mailbox.release(mut m: Mailbox)
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    if !m.holding { return }
+    m.holding = false
+    let text = match m.nameplate {
+        .Some(n) => "{\"type\":\"release\",\"nameplate\":${std.json.encode(n)}}",
+        .None => return,
+    }
+    m.tell(text)?
+}
+
+/// Waits until the server has echoed everything posted, so that closing cannot lose the last word.
+pub fn Mailbox.flush(mut m: Mailbox, deadline: u64)
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    while m.outbox.len() > 0 {
+        if !m.pump(deadline)? { return }
+    }
+}
+
+/// Closes the mailbox, telling the server how it went, and hangs up. Best effort: by now the
+/// transfer has already succeeded or failed.
+pub fn Mailbox.close(move m: Mailbox, mood: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let _ = try {
+        if m.holding && m.nameplate is .Some(n) { m.send_now("{\"type\":\"release\",\"nameplate\":${std.json.encode(n)}}")? }
+        if m.mailbox is .Some(id) {
+            m.send_now("{\"type\":\"close\",\"mailbox\":${std.json.encode(id)},\"mood\":\"$mood\"}")?
+            let deadline = std.sys.Clock.now() + 3 * SECOND
+            while !m.done && m.step(deadline)? { }
+        }
+        true
+    } catch { _ => false }
+    m.hang_up()
+}
+
+/// Drops the connection. The server notices and keeps the mailbox for a while.
+pub fn Mailbox.hang_up(move m: Mailbox) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Mailbox { conn, .. } = move m
+    if move conn is .Some(c) { http.WsConn.abort(move c) }
+}
+
+// Requests
+
+priv fn bind_text(side: str) -> str {
+    "{\"type\":\"bind\",\"appid\":\"$APP_ID\",\"side\":\"$side\",\"client_version\":[\"blood-transfusion\",\"0.1.0\"]}"
+}
+
+priv fn claim_text(nameplate: str) -> str { "{\"type\":\"claim\",\"nameplate\":${std.json.encode(nameplate)}}" }
+
+priv fn open_text(mailbox: str) -> str { "{\"type\":\"open\",\"mailbox\":${std.json.encode(mailbox)}}" }
+
+priv fn add_text(phase: str, hex: str) -> str { "{\"type\":\"add\",\"phase\":\"$phase\",\"body\":\"$hex\"}" }
+
+// Connection
+
+priv fn describe(err: http.WsConnError) -> str {
+    match err {
+        .Transport(.Timeout {}) => "it timed out",
+        .Transport(.Network { err: io }) => io.kind.message(),
+        .Transport(.NoAddress { .. }) => "no such host; is this computer online?",
+        .Transport(.Tls { .. }) => "the secure connection could not be set up ($err)",
+        _ => "$err",
+    }
+}
+
+priv fn is_timeout(err: http.WsConnError) -> bool { err is .Transport(.Timeout {}) }
+
+priv fn dial(url: str, proxy: Option<str>) -> http.WsConn
+    needs { transfusion.Online }
+    fails { Dropped } {
+    if proxy is .Some(p) && url.starts_with("wss://") { return transfusion.proxy.connect(url, p)? }
+    let config = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 20_000 }
+    try {
+        provide { http.DnsLookup } { http.WsConn.connect(url, [], .None, config)? }
+    } catch { err => fail Dropped { why: describe(err) } }
+}
+
+/// Makes `c` the current connection, hanging up on any earlier one.
+priv fn Mailbox.put_back(mut m: Mailbox, move c: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let old = std.mem.replace(mut m.conn, .Some(c))
+    if move old is .Some(stale) { http.WsConn.abort(move stale) }
+}
+
+/// Sends on the current connection, once.
+priv fn Mailbox.send_now(mut m: Mailbox, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Dropped } {
+    let deadline = std.sys.Clock.now() + REPLY_NS
+    let .Some(c) = m.conn.take() else { fail Dropped { why: "not connected" } }
+    let sent = try c.send_text(text, deadline)
+    m.put_back(move c)
+    if move sent is .Err(err) { fail Dropped { why: describe(err) } }
+}
+
+/// Sends, reconnecting if the line is dead. State that a new connection needs is replayed by
+/// [[Mailbox.reconnect]], so `text` is only repeated when that does not already cover it.
+priv fn Mailbox.tell(mut m: Mailbox, text: str)
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    try { m.send_now(text)? } catch { Dropped { why } => m.reconnect(why)? }
+}
+
+/// Dials again with growing pauses, then restores the claim, the mailbox and unsent messages.
+priv fn Mailbox.reconnect(mut m: Mailbox, why: str)
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    let last = why.clone()
+    for attempt in 0..RETRIES {
+        let old = m.conn.take()
+        if move old is .Some(c) { http.WsConn.abort(move c) }
+        std.sys.Clock.sleep(std.time.seconds(std.num.min(attempt * attempt, 30).to_i64()))
+        let restored = try {
+            m.put_back(dial(m.url, m.proxy)?)
+            m.restore()?
+            true
+        } catch {
+            Dropped { why: again } => { last = again; false },
+        }
+        if restored { return }
+    }
+    fail transfusion.stop(.Network, "Lost the connection to the mailbox server: $last")
+}
+
+priv fn Mailbox.restore(mut m: Mailbox) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Dropped } {
+    let texts: Vec<str> = [bind_text(m.side)]
+    match m.nameplate {
+        .None => texts.push("{\"type\":\"allocate\"}"),
+        .Some(n) => if m.holding { texts.push(claim_text(n)) },
+    }
+    if m.mailbox is .Some(id) {
+        texts.push(open_text(id))
+        for u in m.outbox { texts.push(add_text(u.phase, u.body)) }
+    }
+    for t in texts { m.send_now(t)? }
+}
+
+/// Handles one server message, or answers false at `deadline`. Reconnects if the line drops.
+priv fn Mailbox.pump(mut m: Mailbox, deadline: u64) -> bool
+    needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    try { m.step(deadline)? } catch {
+        Dropped { why } => { m.reconnect(why)?; true },
+        s => fail s,
+    }
+}
+
+priv fn Mailbox.step(mut m: Mailbox, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Dropped, transfusion.Stop } {
+    if std.sys.Clock.now() >= deadline { return false }
+    let .Some(c) = m.conn.take() else { fail Dropped { why: "not connected" } }
+    let next = try c.next_event(deadline)
+    m.put_back(move c)
+    let event = match move next {
+        .Ok(e) => e,
+        .Err(err) => {
+            if is_timeout(err) { return false }
+            fail Dropped { why: describe(err) }
+        },
+    }
+    match move event {
+        .None => fail Dropped { why: "the server hung up" },
+        .Some(.Closed(_)) => fail Dropped { why: "the server hung up" },
+        .Some(.Message(.Text(text))) => {
+            let follow_up = try { m.handle(text)? } catch {
+                std.json.Bad { .. } => fail transfusion.stop(.Network, "The mailbox server sent something unreadable."),
+                s => fail s,
+            }
+            if follow_up is .Some(reply) { m.send_now(reply)? }
+        },
+        .Some(_) => (),
+    }
+    true
+}
+
+/// Applies one server message, answering with what to send next, if anything.
+priv fn Mailbox.handle(mut m: Mailbox, text: str) -> Option<str> fails { std.json.Bad, transfusion.Stop } {
+    let c = std.json.Cursor.new(text)
+    let kind = c.str_or("type", "")?
+    if kind == "welcome" {
+        let w = c.field("welcome")?
+        if w.opt_str("error")? is .Some(err) {
+            fail transfusion.stop(.Network, "The mailbox server refused: ${transfusion.text.shown(err)}")
+        }
+        if w.opt_str("motd")? is .Some(motd) { m.notice = .Some(motd.clone()) }
+    } else if kind == "allocated" {
+        m.nameplate = .Some(c.field("nameplate")?.as_str()?)
+    } else if kind == "claimed" {
+        let id = c.field("mailbox")?.as_str()?
+        if m.mailbox is .None {
+            let reply = open_text(id)
+            m.mailbox = .Some(id)
+            return .Some(reply)
+        }
+    } else if kind == "message" {
+        m.receive(c.field("side")?.as_str()?, c.field("phase")?.as_str()?, c.field("body")?.as_str()?)?
+    } else if kind == "closed" {
+        m.done = true
+    } else if kind == "error" {
+        let err = c.str_or("error", "unknown error")?
+        if err == "crowded" {
+            fail transfusion.stop(.WrongCode, "Two other computers are already using that code. Ask for a new one.")
+        }
+        fail transfusion.stop(.Network, "The mailbox server refused: ${transfusion.text.shown(err)}")
+    }
+    .None
+}
+
+/// Files a mailbox message: our own comes back as a receipt, anyone else's is kept once.
+priv fn Mailbox.receive(mut m: Mailbox, move side: str, move phase: str, body: str) fails { transfusion.Stop } {
+    if side == m.side {
+        for i in 0..m.outbox.len() {
+            if m.outbox[i].phase == phase {
+                let _ = try m.outbox.remove(i)
+                break
+            }
+        }
+        return
+    }
+    for s in m.seen {
+        if s == phase { return }
+    }
+    let bytes = try { std.enc.hex_decode_vec(body)? } catch {
+        _ => fail transfusion.stop(.Peer, "The other side sent something unreadable."),
+    }
+    m.seen.push(phase.clone())
+    m.inbox.push(Message { phase, side, body: bytes })
+}

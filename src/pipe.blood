@@ -1,0 +1,150 @@
+/// The encrypted stream between the two computers once they are connected: length-prefixed records,
+/// each sealed under a key for its direction and numbered, so none can be changed, dropped,
+/// repeated or reordered without the other end noticing.
+namespace transfusion.pipe
+
+/// Give up when nothing has moved for this long.
+priv const STALL_NS: u64 = 60_000_000_000
+/// Plaintext the sender puts in one record.
+pub const CHUNK: u64 = 65_536
+/// Nonce and tag, as NaCl's SecretBox lays them out in front of the ciphertext.
+priv const OVERHEAD: u64 = 40
+/// The longest record accepted, far above what any known client sends.
+priv const MAX_RECORD: u64 = 4_194_304
+priv const READ_SIZE: u64 = 262_144
+
+pub linear struct Pipe {
+    priv fd: std.os.Fd,
+    priv poll: std.sys.Poller,
+    priv tx_key: [u8; 32],
+    priv rx_key: [u8; 32],
+    priv tx_count: u64,
+    priv rx_count: u64,
+    priv tx: std.bytes.Bytes,
+    priv rx: std.bytes.Bytes,
+    priv rx_at: u64,
+}
+
+/// Takes over connected, non-blocking `fd`. `early` is anything already read past the handshake.
+pub fn Pipe.new(move fd: std.os.Fd, transit_key: [u8; 32], sending: bool, move early: std.bytes.Bytes) -> Pipe
+    needs { std.sys.Net, std.sys.Poll } fails { transfusion.Stop } {
+    let opened = try watch(fd)
+    match move opened {
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail transfusion.net_stop("Cannot use the connection", e)
+        },
+        .Ok(poll) => {
+            let from_sender = transfusion.keys.derive(transit_key, "transit_record_sender_key")
+            let from_receiver = transfusion.keys.derive(transit_key, "transit_record_receiver_key")
+            Pipe {
+                fd, poll, tx_key: if sending { from_sender } else { from_receiver },
+                rx_key: if sending { from_receiver } else { from_sender }, tx_count: 0, rx_count: 0,
+                tx: std.bytes.Bytes.zeroed(4 + OVERHEAD + CHUNK), rx: early, rx_at: 0,
+            }
+        },
+    }
+}
+
+priv fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    errdefer transfusion.close_poll(mut poll)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    poll
+}
+
+pub fn Pipe.close(move p: Pipe) needs { std.sys.Net, std.sys.Poll } {
+    let Pipe { fd, poll, tx_key, rx_key, .. } = move p
+    std.crypto.Wipe.wipe_in_place(mut tx_key)
+    std.crypto.Wipe.wipe_in_place(mut rx_key)
+    transfusion.close_poll(mut poll)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn put_nonce(count: u64) -> [u8; 24] {
+    let n: [u8; 24] = [0; 24]
+    for i in 0u64..8 { n[16 + i] = (count >> (56 - 8 * i)).to_u8() }
+    n
+}
+
+/// Seals `plain`, at most [[CHUNK]] bytes, and sends all of it.
+pub fn Pipe.send(mut p: Pipe, plain: [u8]) needs { std.sys.Net, std.sys.Poll } fails { transfusion.Stop }
+    requires plain.len() <= 65_536 {
+    let total = 4 + OVERHEAD + plain.len()
+    p.tx.resize(total, 0)
+    p.tx.put_u32_be(0, (OVERHEAD + plain.len()).to_u32())
+    let nonce = put_nonce(p.tx_count)
+    p.tx_count += 1
+    p.tx.copy_from_slice(4, nonce, 0, 24)
+    transfusion.secretbox.seal(p.tx_key, nonce, plain, mut p.tx.slice_mut(28, total))
+    let at: u64 = 0
+    while at < total {
+        let sent = try { std.sys.Net.send_from(p.fd, p.tx, at)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            _ => fail lost(),
+        }
+        at += sent
+        if sent == 0 { p.wait(.Writable, STALL_NS)? }
+    }
+}
+
+/// Waits for the next record and appends its contents to `into`. `idle_ns` limits the wait for
+/// each piece of it, for the times the other side is busy with something slow.
+pub fn Pipe.receive(mut p: Pipe, mut into: std.bytes.Bytes, idle_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll }
+    fails { transfusion.Stop } {
+    p.fill(4, idle_ns)?
+    let len = std.bytes.load_u32_be(p.rx, p.rx_at).to_u64()
+    if len < OVERHEAD || len > MAX_RECORD { fail garbled() }
+    p.fill(4 + len, idle_ns)?
+    let from = p.rx_at + 4
+    let nonce = put_nonce(p.rx_count)
+    if !std.bytes.eq(p.rx.view_range(from, from + 24), nonce) { fail garbled() }
+    p.rx_count += 1
+    let start = into.len()
+    let plain = len - OVERHEAD
+    into.resize(start + plain, 0)
+    try {
+        transfusion.secretbox.open(p.rx_key, nonce, p.rx.view_range(from + 24, from + len), mut into.slice_mut(start, start + plain))?
+    } catch { transfusion.secretbox.Forged {} => fail garbled() }
+    p.rx_at = from + len
+    plain
+}
+
+/// Reads until `want` unread bytes are buffered.
+priv fn Pipe.fill(mut p: Pipe, want: u64, idle_ns: u64) needs { std.sys.Net, std.sys.Poll } fails { transfusion.Stop } {
+    if p.rx.len() - p.rx_at >= want { return }
+    p.rx.consume(p.rx_at)
+    p.rx_at = 0
+    while p.rx.len() < want {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(p.fd, mut p.rx, READ_SIZE)?) } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => .None,
+            _ => fail lost(),
+        }
+        match got {
+            .Some(0) => fail lost(),
+            .Some(_) => (),
+            .None => p.wait(.Readable, idle_ns)?,
+        }
+    }
+}
+
+priv fn Pipe.wait(mut p: Pipe, for_what: std.sys.InterestFlag, limit_ns: u64) needs { std.sys.Poll }
+    fails { transfusion.Stop } {
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = try {
+        std.sys.Poll.modify_fd(mut p.poll, p.fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(for_what))?
+        loop {
+            let n = std.sys.Poll.wait(mut p.poll, mut events, .Some(limit_ns))?
+            if n > 0 || !p.poll.was_interrupted() { break n }
+        }
+    } catch { e => fail transfusion.net_stop("Cannot use the connection", e) }
+    if ready == 0 {
+        fail transfusion.stop(.Network, "The connection stalled: nothing moved for ${transfusion.text.duration(limit_ns / 1_000_000_000)}.")
+    }
+}
+
+priv fn lost() -> transfusion.Stop { transfusion.stop(.Network, "The connection to the other computer was lost.") }
+
+priv fn garbled() -> transfusion.Stop {
+    transfusion.stop(.Peer, "What arrived was damaged or tampered with, so the transfer was stopped.")
+}

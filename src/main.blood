@@ -1,0 +1,73 @@
+/// `transfuse`: send files between two computers with a short code, encrypted end to end.
+namespace transfusion
+
+/// Ends the conversation: tells the other side why if this side gave up, closes the mailbox, and
+/// passes `result` on.
+pub fn wind_up(move m: transfusion.mailbox.Mailbox, bond: transfusion.mailbox.Bond, result: Result<(), Stop>)
+    needs { Online } fails { Stop } {
+    match result {
+        .Ok(_) => {
+            let _ = try m.flush(std.sys.Clock.now() + 5_000_000_000)
+            transfusion.mailbox.Mailbox.close(move m, "happy")
+        },
+        .Err(s) => {
+            if bond.made && s.cause is .File | .Peer | .Declined {
+                // File errors name local paths, which are nobody else's business.
+                let why = match s.cause {
+                    .Declined => "transfer rejected",
+                    .File => "a file could not be read or written on their computer",
+                    _ => first_line(s.message),
+                }
+                let last = bond.clone()
+                let _ = try {
+                    m.say(mut last, "{\"error\":${std.json.encode(why)}}")?
+                    m.flush(std.sys.Clock.now() + 3_000_000_000)?
+                }
+            }
+            transfusion.mailbox.Mailbox.close(move m, if s.cause is .WrongCode { "scary" } else { "errory" })
+            fail stop(s.cause, s.message.clone())
+        },
+    }
+}
+
+priv fn first_line(s: str) -> str { s.split("\n")[0].clone() }
+
+priv fn run(command: Command) needs { Online, std.sys.Fs, transfusion.Console } fails { Stop } {
+    match command {
+        .Send { paths, text, code, words, common } => transfusion.send.run(transfusion.send.Request {
+            paths: paths.clone(), text: text.clone(), code: code.clone(), words, route: common.route()?,
+        })?,
+        .Receive { code, output, yes, common } => transfusion.receive.run(transfusion.receive.Request {
+            code: code.clone(), output: output.clone(), yes, route: common.route()?,
+        })?,
+    }
+}
+
+priv fn wants_json(command: Command) -> bool {
+    match command {
+        .Send { common, .. } => common.json,
+        .Receive { common, .. } => common.json,
+    }
+}
+
+/// Runs the command, reporting any failure, and gives the exit status.
+priv fn finish(command: Command) -> u8 needs { Online, std.sys.Fs, Console } {
+    try {
+        run(command)?
+        transfusion.ui.event("done", "")
+        0
+    } catch {
+        Stop { cause, message } => {
+            let code = cause.exit_code()
+            transfusion.ui.tell(message, "failed", "\"code\":$code,\"text\":${std.json.encode(message)}")
+            code
+        },
+    }
+}
+
+pub fn main() -> u8 needs { Online, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    cli.run_as<Command>("transfuse", "transfuse $VERSION") { command =>
+        if wants_json(command) { provide { Voice.Program } { finish(command) } }
+        else { provide { Voice.Person } { finish(command) } }
+    }
+}

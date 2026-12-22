@@ -1,0 +1,401 @@
+/// Finding a path between the two computers. Both listen, both dial every address the other one
+/// offered, and both try the relay a little later; the sender picks the first path that proves it
+/// knows the key. Nothing but that proof is exchanged before a path is chosen.
+namespace transfusion.transit
+
+/// The relay gets this much less of a head start when a direct path might work.
+priv const RELAY_DELAY_NS: u64 = 2_000_000_000
+priv const LIMIT_NS: u64 = 120_000_000_000
+/// Connections tried or accepted at once; more than any honest peer needs.
+priv const MAX_RUNNERS: u64 = 64
+/// Addresses taken from the other side.
+priv const MAX_HINTS: u64 = 24
+priv const LISTENER: u64 = 1_000_000
+
+@derive(Eq, Show)
+pub struct Hint {
+    pub host: str,
+    pub port: u16,
+}
+
+pub struct Hints {
+    pub direct: Vec<Hint>,
+    pub relays: Vec<Hint>,
+}
+
+/// `tcp:HOST:PORT`, as `wormhole --transit-helper` writes it; `HOST:PORT` works too.
+pub fn parse_relay(text: str) -> Option<Hint> {
+    let rest: str = if text.starts_with("tcp:") { text[4..].clone() } else { text.clone() }
+    let bytes: [u8] = rest
+    let colon = std.bytes.rfind_byte(bytes, ':')?
+    let bracketed = rest.starts_with("[") && colon >= 2 && bytes[colon - 1] == ']'
+    let host: str = ""
+    host.push(if bracketed { rest[1..colon - 1] } else { rest[0..colon] })
+    let port = (try std.text.parse_u64(rest[colon + 1..])).ok()?
+    if host.is_empty() || port == 0 || port > 65535 { return .None }
+    .Some(Hint { host, port: port.to_u16() })
+}
+
+/// The `transit` message: what this side can do and where it can be reached.
+pub fn offer(hints: Hints) -> str {
+    let out: str = "{\"transit\":{\"abilities-v1\":[{\"type\":\"direct-tcp-v1\"},{\"type\":\"relay-v1\"}],\"hints-v1\":["
+    let first = true
+    for h in hints.direct {
+        if !first { out.push(",") }
+        first = false
+        push_hint(mut out, h)
+    }
+    for h in hints.relays {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"type\":\"relay-v1\",\"hints\":[")
+        push_hint(mut out, h)
+        out.push("]}")
+    }
+    out.push("]}}")
+    out
+}
+
+priv fn push_hint(mut out: str, h: Hint) {
+    out.push("{\"type\":\"direct-tcp-v1\",\"priority\":0.0,\"hostname\":${std.json.encode(h.host)},\"port\":${h.port}}")
+}
+
+/// Reads the other side's `transit` message body. Kinds of hint this does not know are skipped.
+pub fn read_hints(transit: std.json.Cursor) -> Hints fails { std.json.Bad } {
+    let out = Hints { direct: [], relays: [] }
+    if transit.opt_field("hints-v1")? is .Some(list) {
+        while list.next_elem()? is .Some(h) {
+            let kind = h.str_or("type", "")?
+            if kind == "direct-tcp-v1" {
+                if read_hint(h)? is .Some(hint) && out.direct.len() < MAX_HINTS { out.direct.push(hint) }
+            } else if kind == "relay-v1" && h.opt_field("hints")? is .Some(inner) {
+                while inner.next_elem()? is .Some(r) {
+                    if read_hint(r)? is .Some(hint) && out.relays.len() < 4 { out.relays.push(hint) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn read_hint(h: std.json.Cursor) -> Option<Hint> fails { std.json.Bad } {
+    if h.str_or("type", "")? != "direct-tcp-v1" { return .None }
+    let host = h.str_or("hostname", "")?
+    let port = h.u64_or("port", 0)?
+    if host.is_empty() || host.len() > 255 || port == 0 || port > 65535 { return .None }
+    .Some(Hint { host, port: port.to_u16() })
+}
+
+// Listening
+
+/// A socket the other side can connect to, and the addresses to tell them.
+pub linear struct Door {
+    priv listener: Option<std.os.Fd>,
+    pub hints: Vec<Hint>,
+}
+
+/// Opens a listening socket, or a door that is shut when `listen` is false or listening fails.
+/// Never being reachable is normal and not an error.
+pub fn Door.open(listen: bool) -> Door needs { std.sys.Net } {
+    if !listen { return Door { listener: .None, hints: [] } }
+    let bound = try std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), std.sys.ListenOptions {})
+    let .Ok(fd) = move bound else { return Door { listener: .None, hints: [] } }
+    let hints: Vec<Hint> = try {
+        let port = std.sys.Net.local_port(fd)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        let all = std.sys.Net.local_addrs()?
+        let outside = [Hint { host: a.text(), port } for a in all if a.octets()[0] != 127]
+        if outside.len() > 0 { outside } else { [Hint { host: "127.0.0.1", port }] }
+    } catch { _ => [] }
+    Door { listener: .Some(fd), hints }
+}
+
+pub fn Door.close(move d: Door) needs { std.sys.Net } {
+    let Door { listener, .. } = move d
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+// Racing
+
+@derive(Eq, Show, Copy)
+priv enum Stage {
+    /// Waiting for TCP to connect.
+    Connecting,
+    /// Waiting for the relay to find our partner.
+    AtRelay,
+    /// Waiting for the other side to prove it has the key.
+    Proving,
+    /// Receiver only: waiting for the sender to choose.
+    Waiting,
+    Chosen,
+    Dead,
+}
+
+priv linear struct Runner {
+    fd: std.os.Fd,
+    stage: Stage,
+    relay: bool,
+    /// Who is at the other end, for people.
+    peer: str,
+    rx: std.bytes.Bytes,
+}
+
+/// The chosen path.
+pub linear struct Path {
+    pub pipe: transfusion.pipe.Pipe,
+    pub relay: bool,
+    pub peer: str,
+}
+
+/// Says how the two sides are connected.
+pub fn Path.announce(p: Path) needs { transfusion.Console } {
+    let line = if p.relay { "Connected through the relay at ${p.peer}." } else { "Connected directly to ${p.peer}." }
+    transfusion.ui.tell(line, "connected", "\"relay\":${p.relay}")
+}
+
+/// The relays to try: ours, and theirs when they use another.
+pub fn relays(ours: Hint, theirs: Hints) -> Vec<Hint> {
+    let out = [ours.clone()]
+    for h in theirs.relays {
+        if h != ours { out.push(h.clone()) }
+    }
+    out
+}
+
+/// Closes a path that is no longer needed.
+pub fn Path.close(move p: Path) needs { std.sys.Net, std.sys.Poll } {
+    let Path { pipe, .. } = move p
+    transfusion.pipe.Pipe.close(move pipe)
+}
+
+priv linear struct Race {
+    key: [u8; 32],
+    sending: bool,
+    poll: std.sys.Poller,
+    listener: Option<std.os.Fd>,
+    runners: Vec<Runner>,
+}
+
+/// Finds a path to the other side over `door`, `theirs` and `relays`.
+pub fn connect(move door: Door, key: [u8; 32], sending: bool, theirs: Hints, relays: Vec<Hint>) -> Path
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { transfusion.Stop } {
+    let Door { listener, .. } = move door
+    let opened = try std.sys.Poll.open()
+    match move opened {
+        .Err(e) => {
+            if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            fail transfusion.net_stop("Cannot watch for connections", e)
+        },
+        .Ok(poll) => {
+            let race = Race { key, sending, poll, listener, runners: Vec.new_linear<Runner>() }
+            let won = try race.run(theirs, relays)
+            finish(move race, won)?
+        },
+    }
+}
+
+/// Keeps the winner and closes everything else.
+priv fn finish(move race: Race, won: Result<u64, transfusion.Stop>) -> Path
+    needs { std.sys.Net, std.sys.Poll } fails { transfusion.Stop } {
+    let Race { key, sending, poll, listener, runners } = move race
+    transfusion.close_poll(mut poll)
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    let winner: Option<Runner> = .None
+    Vec.drain_with(move runners) { move r =>
+        if r.stage is .Chosen && winner is .None {
+            let empty = std.mem.replace(mut winner, .Some(r))
+            discard(move empty)
+        } else {
+            discard(.Some(r))
+        }
+    }
+    match move winner {
+        .Some(r) => {
+            let Runner { fd, relay, peer, rx, .. } = move r
+            Path { pipe: transfusion.pipe.Pipe.new(move fd, key, sending, rx)?, relay, peer }
+        },
+        .None => match won {
+            .Err(s) => fail transfusion.stop(s.cause, s.message.clone()),
+            .Ok(_) => fail transfusion.stop(.Network, "No connection to the other computer could be made."),
+        },
+    }
+}
+
+priv fn discard(move r: Option<Runner>) needs { std.sys.Net } {
+    if move r is .Some(x) {
+        let Runner { fd, .. } = move x
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn Race.run(mut r: Race, theirs: Hints, relays: Vec<Hint>) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { transfusion.Stop } {
+    let side = std.enc.hex_str(transfusion.random_bytes(8)?)
+    let start = std.sys.Clock.now()
+    if r.listener is .Some(fd) {
+        try { std.sys.Poll.register_fd(mut r.poll, fd.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))? } catch { _ => () }
+    }
+    for h in theirs.direct { r.dial(h, false) }
+    let relay_at = if theirs.direct.len() > 0 { start + RELAY_DELAY_NS } else { start }
+    let relays_tried = false
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        if !relays_tried && now >= relay_at {
+            relays_tried = true
+            for h in relays { r.dial(h, true) }
+        }
+        if now >= start + LIMIT_NS || (relays_tried && r.listener is .None && r.living() == 0) {
+            fail transfusion.stop(.Network, "The two computers could not reach each other, directly or through the relay.")
+        }
+        let until = if relays_tried { start + LIMIT_NS } else { relay_at }
+        try { let _ = std.sys.Poll.wait(mut r.poll, mut events, .Some(until - now))? } catch {
+            e => fail transfusion.net_stop("Cannot watch for connections", e),
+        }
+        for e in events {
+            if e.token.raw == LISTENER {
+                r.welcome()
+            } else if r.advance(e.token.raw, side) {
+                return e.token.raw
+            }
+        }
+    }
+}
+
+priv fn Race.living(r: Race) -> u64 {
+    let n: u64 = 0
+    for i in 0..r.runners.len() {
+        if r.runners[i].stage != .Dead { n += 1 }
+    }
+    n
+}
+
+/// Starts connecting to every address of `h`.
+priv fn Race.dial(mut r: Race, h: Hint, relay: bool) needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    for a in transfusion.dial.addresses(h.host, h.port) {
+        if r.runners.len() >= MAX_RUNNERS { return }
+        let begun = try std.sys.Net.connect_start(a)
+        match move begun {
+            .Ok(.Connected { fd }) => r.enter(move fd, relay, h.host),
+            .Ok(.InProgress { fd }) => r.enter(move fd, relay, h.host),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Adds a runner that is, or is about to be, connected. The first writable event says which.
+priv fn Race.enter(mut r: Race, move fd: std.os.Fd, relay: bool, peer: str) needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: r.runners.len() }
+    let watched = try std.sys.Poll.register_fd(mut r.poll, fd.borrow(), token, std.sys.Interest.of(.Writable))
+    let stage: Stage = if watched is .Ok(_) { .Connecting } else { .Dead }
+    r.runners.push_linear(Runner { fd, stage, relay, peer: transfusion.text.shown(peer), rx: std.bytes.Bytes.new() })
+}
+
+/// Accepts whoever is at the door. They still have to prove they know the key.
+priv fn Race.welcome(mut r: Race) needs { std.sys.Net, std.sys.Poll } {
+    let accepted: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    if r.listener is .Some(door) {
+        while (try std.sys.Net.accept_nonblocking(door)).ok() is .Some(fd) { accepted.push_linear(move fd) }
+    }
+    Vec.drain_with(move accepted) { move fd =>
+        if r.runners.len() < MAX_RUNNERS { r.enter(move fd, false, "the other computer") } else { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+/// Moves runner `i` along after an event. True when it is the chosen path.
+priv fn Race.advance(mut r: Race, i: u64, side: str) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if i >= r.runners.len() || r.runners[i].stage is .Dead | .Chosen { return false }
+    let next: Stage = try { r.step(i, side)? } catch { std.sys.IoError { .. } => .Dead }
+    r.runners[i].stage = next
+    if next is .Dead { let _ = try std.sys.Poll.deregister_fd(mut r.poll, r.runners[i].fd.borrow()) }
+    next is .Chosen
+}
+
+priv fn Race.step(mut r: Race, i: u64, side: str) -> Stage needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let stage = r.runners[i].stage
+    if stage is .Connecting {
+        std.sys.Net.connect_finish(r.runners[i].fd)?
+        std.sys.Poll.modify_fd(mut r.poll, r.runners[i].fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
+        if r.runners[i].relay {
+            let token = std.enc.hex_str(transfusion.keys.derive(r.key, "transit_relay_token"))
+            std.sys.Net.send(r.runners[i].fd, "please relay $token for side $side\n")?
+            return .AtRelay
+        }
+        std.sys.Net.send(r.runners[i].fd, greeting(r.key, r.sending))?
+        return .Proving
+    }
+    let arrived = std.bytes.Bytes.new()
+    let got = try { std.sys.Net.recv_upto(r.runners[i].fd, mut arrived, 4096)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return stage,
+        e => fail e,
+    }
+    if got == 0 { return .Dead }
+    r.runners[i].rx.push_bytes(arrived)
+    loop {
+        let before = r.runners[i].stage
+        let after = r.read(i)?
+        r.runners[i].stage = after
+        if after == before || after is .Dead | .Chosen { return after }
+    }
+}
+
+/// Reads one line of the handshake from what runner `i` has received so far.
+priv fn Race.read(mut r: Race, i: u64) -> Stage needs { std.sys.Net } fails { std.sys.IoError } {
+    match r.runners[i].stage {
+        .AtRelay => match r.expect(i, b"ok\n") {
+            .Some(true) => {
+                std.sys.Net.send(r.runners[i].fd, greeting(r.key, r.sending))?
+                .Proving
+            },
+            .Some(false) => .Dead,
+            .None => .AtRelay,
+        },
+        .Proving => match r.expect(i, greeting(r.key, !r.sending)) {
+            .Some(true) => {
+                if !r.sending { return .Waiting }
+                std.sys.Net.send(r.runners[i].fd, b"go\n")?
+                .Chosen
+            },
+            .Some(false) => .Dead,
+            .None => .Proving,
+        },
+        .Waiting => match r.expect(i, b"go\n") {
+            .Some(true) => .Chosen,
+            .Some(false) => .Dead,
+            .None => .Waiting,
+        },
+        other => other,
+    }
+}
+
+/// Whether what runner `i` received starts with `want`, consuming it if so. Nothing while it could
+/// still turn out either way.
+priv fn Race.expect(mut r: Race, i: u64, want: [u8]) -> Option<bool> {
+    if r.runners[i].rx.len() < want.len() { return .None }
+    let same = std.crypto.ct_eq(r.runners[i].rx.view_range(0, want.len()), want)
+    if same { r.runners[i].rx.consume(want.len()) }
+    .Some(same)
+}
+
+/// The line that proves the sender or the receiver holds the key.
+priv fn greeting(key: [u8; 32], sender: bool) -> str {
+    let role = if sender { "sender" } else { "receiver" }
+    "transit $role ${std.enc.hex_str(transfusion.keys.derive(key, "transit_$role"))} ready\n\n"
+}
+
+test "relay addresses parse in both spellings" {
+    assert parse_relay("tcp:relay.example:4001") == .Some(Hint { host: "relay.example", port: 4001 })
+    assert parse_relay("[::1]:4001") == .Some(Hint { host: "::1", port: 4001 })
+    assert parse_relay("relay.example") == .None
+    assert parse_relay("tcp:relay.example:0") == .None
+}
+
+test "hints survive a round trip and unknown kinds are skipped" {
+    let ours = Hints { direct: [Hint { host: "10.0.0.2", port: 5000 }], relays: [Hint { host: "relay.example", port: 4001 }] }
+    let text = offer(ours)
+    let back = read_hints(std.json.Cursor.new(text).field("transit")?)?
+    assert back.direct == ours.direct
+    assert back.relays == ours.relays
+    let odd = "{\"hints-v1\":[{\"type\":\"tor-tcp-v1\",\"hostname\":\"x\",\"port\":1},{\"type\":\"direct-tcp-v1\",\"hostname\":\"h\",\"port\":70000}]}"
+    assert read_hints(std.json.Cursor.new(odd))?.direct.len() == 0
+}

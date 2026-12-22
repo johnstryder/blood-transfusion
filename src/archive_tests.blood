@@ -1,0 +1,93 @@
+/// The folder stream and the unpacker, against each other and against damage.
+namespace transfusion.archive_tests
+
+priv fn put(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+}
+
+priv fn sample() -> Vec<transfusion.source.Entry> needs { std.sys.Fs } fails { std.sys.IoError, transfusion.Stop } {
+    std.sys.Fs.make_dir_all("/in/sub/empty")?
+    put("/in/a.txt", "hello")?
+    put("/in/zero", "")?
+    put("/in/sub/long", std.text.repeat("blood ", 40_000))?
+    transfusion.source.find_all([("/in", "")])?.entries
+}
+
+/// The whole stream, read `step` bytes at a time.
+priv fn collect(mut s: transfusion.source.Source, step: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { transfusion.Stop } {
+    let all = std.bytes.Bytes.new()
+    while s.fill(mut all, step)? > 0 { }
+    all
+}
+
+priv fn archive(step: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, transfusion.Stop } {
+    let s = transfusion.source.Source.new(sample()?, false)
+    defer transfusion.source.Source.close(move s)
+    collect(mut s, step)?
+}
+
+priv fn unpack(zip: [u8], into: str, limit: u64) -> transfusion.unpack.Unpacked needs { std.sys.Fs }
+    fails { std.sys.IoError, transfusion.Stop } {
+    let fd = std.sys.Fs.open("$into.zip", .ReadWriteCreateNew)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, zip)?
+    std.sys.Fs.make_dir_all(into)?
+    transfusion.unpack.unpack(fd, zip.len(), into, limit)?
+}
+
+test "a folder stream is as long as promised, and the same at any read size and after a restart" {
+    provide { std.sys.MemFs } {
+        let entries = sample()?
+        let promised = transfusion.source.archive_len(entries)
+        let s = transfusion.source.Source.new(entries, false)
+        defer transfusion.source.Source.close(move s)
+        let whole = collect(mut s, 65_536)?
+        assert whole.len() == promised
+        s.restart()
+        assert std.bytes.eq(collect(mut s, 7)?, whole)
+        s.restart()
+        let some = std.bytes.Bytes.new()
+        s.fill(mut some, 1000)?
+        s.restart()
+        assert std.bytes.eq(collect(mut s, 4096)?, whole)
+    }
+}
+
+test "a folder comes out as it went in" {
+    provide { std.sys.MemFs } {
+        let zip = archive(65_536)?
+        let done = unpack(zip, "/out", 1_000_000)?
+        assert done.files == 3 && done.bytes == 240_005
+        assert std.sys.Fs.read_text("/out/a.txt")? == "hello"
+        assert std.sys.Fs.read_text("/out/zero")? == ""
+        assert std.sys.Fs.read_text("/out/sub/long")? == std.text.repeat("blood ", 40_000)
+        assert std.sys.Fs.exists("/out/sub/empty")?
+    }
+}
+
+test "an archive holding more than announced is refused" {
+    provide { std.sys.MemFs } {
+        let zip = archive(65_536)?
+        let done: Option<transfusion.unpack.Unpacked> = try unpack(zip, "/out", 240_004)
+        assert done is .None
+    }
+}
+
+test "a damaged archive is refused or unpacks, and never traps" {
+    provide { std.sys.MemFs } {
+        let intact = archive(65_536)?
+        let refused: u64 = 0
+        for round in 0u64..300 {
+            let random = std.tape.fresh(round)
+            let zip = std.bytes.Bytes.new()
+            zip.push_bytes(intact)
+            // The headers are what a parser trusts, so the hits go there.
+            for _i in 0u64..4 { zip.set(zip.len() - 1 - random.pick(400), random.pick(256).to_u8()) }
+            let done: Option<transfusion.unpack.Unpacked> = try unpack(zip, "/out$round", 1_000_000)
+            if done is .None { refused += 1 }
+        }
+        assert refused > 100
+    }
+}

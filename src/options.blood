@@ -1,0 +1,68 @@
+namespace transfusion
+
+pub const VERSION: str = "0.1.0"
+priv const MAILBOX: str = "wss://relay.magic-wormhole.io/v1"
+priv const RELAY: str = "tcp:transit.magic-wormhole.io:4001"
+
+/// Options both commands take.
+@derive(cli.Command)
+pub struct Common {
+    @cli.Command(help: "Show a fingerprint of the connection to compare with the other side")
+    pub verify: bool,
+    @cli.Command(help: "Go through the relay only, so the other side does not learn your IP address")
+    pub relay_only: bool,
+    @cli.Command(help: "Mailbox server to meet at", env: "TRANSFUSE_MAILBOX", value_name: "URL")
+    pub mailbox: Option<str>,
+    @cli.Command(help: "Relay to fall back on", env: "TRANSFUSE_RELAY", value_name: "HOST:PORT")
+    pub relay: Option<str>,
+    @cli.Command(help: "Talk to a program: events on standard output, answers on standard input")
+    pub json: bool,
+}
+
+/// Send files between two computers with a short code, encrypted end to end.
+@derive(cli.Command)
+@cli.Command(name: "transfuse", after_help: "The other side can also use any magic-wormhole client.")
+pub enum Command {
+    @cli.Command(help: "Send files, folders or text")
+    Send {
+        @cli.Command(positional: true, help: "Files and folders to send")
+        paths: Vec<str>,
+        @cli.Command(short: "t", help: "Send this text instead (- reads standard input)")
+        text: Option<str>,
+        @cli.Command(help: "Use this code instead of a random one, such as 42-our-secret-words")
+        code: Option<str>,
+        @cli.Command(help: "Words in the random code; more are harder to guess", default: "2")
+        words: u8,
+        common: Common,
+    },
+    @cli.Command(help: "Receive what someone is sending")
+    Receive {
+        @cli.Command(positional: true, help: "The code from the sender; asked for when left out")
+        code: Option<str>,
+        @cli.Command(short: "o", help: "Folder to save in, or the name to save as")
+        output: Option<str>,
+        @cli.Command(short: "y", help: "Accept without asking")
+        yes: bool,
+        common: Common,
+    },
+}
+
+/// Where to meet and how to connect, from options, then the environment, then the public servers.
+pub struct Route {
+    pub mailbox: str,
+    pub proxy: Option<str>,
+    pub relay: transfusion.transit.Hint,
+    pub direct: bool,
+    pub verify: bool,
+}
+
+pub fn Common.route(c: Common) -> Route needs { std.sys.Env } fails { Stop } {
+    let mailbox = c.mailbox.clone() ?? MAILBOX.clone()
+    let relay_text = c.relay.clone() ?? RELAY.clone()
+    let url = try { http.ws_parse_url(mailbox)? } catch {
+        _ => fail stop(.Usage, "\"${transfusion.text.shown(mailbox)}\" is not a mailbox server address. It should look like $MAILBOX"),
+    }
+    let relay = transfusion.transit.parse_relay(relay_text)
+        ?? fail stop(.Usage, "\"${transfusion.text.shown(relay_text)}\" is not a relay address. It should look like relay.example:4001")
+    Route { mailbox, proxy: transfusion.proxy.for_host(url.host), relay, direct: !c.relay_only, verify: c.verify }
+}

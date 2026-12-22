@@ -1,0 +1,121 @@
+/// Text that came from the other side, made safe to print and to use as a file name; and sizes and
+/// times for people.
+namespace transfusion.text
+
+/// Appends the character at `at` when it is safe to show on a terminal, or an escape such as
+/// `\u{1b}` when it is a control character or one that reorders the text around it.
+priv fn push_shown(mut out: str, cp: u32, raw: str) {
+    let hidden = cp < 0x20 || (cp >= 0x7f && cp < 0xa0) || (cp >= 0x200b && cp <= 0x200f)
+        || (cp >= 0x2028 && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f) || cp == 0xfeff
+    if !hidden { return out.push(raw) }
+    out.push("\\u{")
+    out.push_hex_u64(cp.to_u64(), 0)
+    out.push("}")
+}
+
+/// `s` on one line, with nothing a terminal would act on.
+pub fn shown(s: str) -> str { shown_with(s, false) }
+
+/// Like [[shown]], but line breaks and tabs stay.
+pub fn shown_lines(s: str) -> str { shown_with(s, true) }
+
+priv fn shown_with(s: str, lines: bool) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        let next = at + c.len
+        if lines && (c.c == 10 || c.c == 9) { out.push(s[at..next]) } else { push_shown(mut out, c.c, s[at..next]) }
+        at = next
+    }
+    out
+}
+
+/// Whether `name` stays inside the directory it is created in.
+pub fn safe_component(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.len() > 255 { return false }
+    let bytes: [u8] = name
+    for b in bytes {
+        if b == 0 || b == '/' { return false }
+    }
+    true
+}
+
+/// The last component of a name the sender chose, or nothing if that leaves no usable name. Control
+/// characters have no business in it, and it must leave room for a suffix.
+pub fn base_name(offered: str) -> Option<str> {
+    let bytes: [u8] = offered
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] < ' ' || bytes[i] == 127 { return .None }
+        if bytes[i] == '/' || bytes[i] == '\\' { from = i + 1 }
+    }
+    if bytes.len() - from > 230 { return .None }
+    let name = offered[from..]
+    if safe_component(name) { .Some(name.clone()) } else { .None }
+}
+
+/// `name` with `-n` before its extension: `photo.jpg` and 2 give `photo-2.jpg`.
+pub fn numbered(name: str, n: u64) -> str {
+    let bytes: [u8] = name
+    let dot = std.bytes.rfind_byte(bytes, '.') ?? bytes.len()
+    let split = if dot == 0 { bytes.len() } else { dot }
+    "${name[0..split]}-$n${name[split..]}"
+}
+
+priv const UNITS: [str; 5] = ["B", "kB", "MB", "GB", "TB"]
+
+/// Decimal units with one digit below ten: `832 B`, `4.2 MB`, `17 GB`.
+pub fn size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    let unit: u64 = 0
+    let scale: u64 = 1
+    // Moving up at 999.5 keeps rounding from ever showing "1000 MB".
+    while unit < 4 && bytes >= scale * 1000 - scale / 2 {
+        scale *= 1000
+        unit += 1
+    }
+    let tenths = bytes / scale * 10 + (bytes % scale * 10 + scale / 2) / scale
+    if tenths < 100 { "${tenths / 10}.${tenths % 10} ${UNITS[unit]}" } else { "${(tenths + 5) / 10} ${UNITS[unit]}" }
+}
+
+/// `45 s`, `3 min 20 s`, `2 h 5 min`.
+pub fn duration(seconds: u64) -> str {
+    if seconds < 60 { "$seconds s" }
+    else if seconds < 3600 { "${seconds / 60} min ${seconds % 60} s" }
+    else { "${seconds / 3600} h ${seconds % 3600 / 60} min" }
+}
+
+pub fn count(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+test "control and reordering characters are spelled out" {
+    assert shown("a\u{1b}[31mb") == "a\\u{1b}[31mb"
+    assert shown("gpj\u{202e}.exe") == "gpj\\u{202e}.exe"
+    assert shown("naïve 日本.txt") == "naïve 日本.txt"
+    assert shown("a\nb") == "a\\u{a}b"
+    assert shown_lines("a\nb\u{7}") == "a\nb\\u{7}"
+}
+
+test "offered names lose their directories" {
+    assert base_name("../../etc/passwd") == .Some("passwd")
+    assert base_name("C:\\Users\\x\\note.txt") == .Some("note.txt")
+    for bad in ["", ".", "..", "a/..", "dir/", "nul\u{0}l", "bell\u{7}"] {
+        assert base_name(bad) == .None
+    }
+}
+
+test "numbered names keep their extension" {
+    assert numbered("photo.jpg", 2) == "photo-2.jpg"
+    assert numbered("README", 3) == "README-3"
+    assert numbered(".bashrc", 2) == ".bashrc-2"
+}
+
+test "sizes read naturally" {
+    assert size(0) == "0 B"
+    assert size(999) == "999 B"
+    assert size(1000) == "1.0 kB"
+    assert size(4_200_000) == "4.2 MB"
+    assert size(9_970_000) == "10 MB"
+    assert size(999_600_000) == "1.0 GB"
+    assert size(17_300_000_000) == "17 GB"
+}

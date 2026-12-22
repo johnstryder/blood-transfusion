@@ -1,0 +1,93 @@
+/// The file that data lands in until all of it is here: `NAME.transfusion-part`, next to where the
+/// result will go. If the transfer breaks it stays, and the next attempt continues from it.
+namespace transfusion.receive
+
+pub linear struct Part {
+    priv fd: std.os.Fd,
+    priv path: str,
+    /// Bytes written, and their running checksum.
+    priv at: u64,
+    priv hash: std.crypto.Sha256,
+    /// Renamed to its final name.
+    priv moved: bool,
+}
+
+/// Opens the part file for `target`. Anything in it from last time is counted when `resume` allows
+/// and it could belong to a stream of `len` bytes; otherwise it is emptied.
+pub fn Part.open(target: str, len: u64, resume: bool) -> Part needs { std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    let path = "$target.transfusion-part"
+    let what = "Cannot write ${transfusion.text.shown(path)}"
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)
+    match move opened {
+        .Err(e) => fail transfusion.file_stop(what, e),
+        .Ok(fd) => {
+            let hash = std.crypto.Sha256.new()
+            let ready = try prepare(fd, what, len, resume, mut hash)
+            match ready {
+                .Ok(at) => Part { fd, path, at, hash, moved: false },
+                .Err(s) => {
+                    std.sys.close_quiet(move fd)
+                    fail transfusion.stop(s.cause, s.message.clone())
+                },
+            }
+        },
+    }
+}
+
+priv fn prepare(fd: std.os.Fd, what: str, len: u64, resume: bool, mut hash: std.crypto.Sha256) -> u64
+    needs { std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) { fail transfusion.stop(.File, "$what: it is not a file.") }
+        let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        if locked is .Err(e) && e.kind is .WouldBlock { fail transfusion.stop(.File, "$what: another transfer is using it.") }
+        if !resume || st.len == 0 || st.len > len {
+            std.sys.Fs.truncate(fd, 0)?
+            return 0
+        }
+        if st.len > 100_000_000 { transfusion.ui.say("Checking the ${transfusion.text.size(st.len)} from last time…") }
+        let piece = std.bytes.Bytes.with_capacity(WRITE_SIZE)
+        let at: u64 = 0
+        while at < st.len {
+            piece.clear()
+            let n = std.sys.Fs.read_at(fd, at, WRITE_SIZE, mut piece)?
+            if n == 0 { break }
+            hash.update(piece)
+            at += n
+        }
+        at
+    } catch {
+        std.sys.IoError { kind, path } => fail transfusion.file_stop(what, std.sys.IoError { kind, path }),
+        s => fail s,
+    }
+}
+
+pub fn Part.digest(p: Part) -> str {
+    let out: [u8; 32] = [0; 32]
+    p.hash.finish_into(mut out)
+    std.enc.hex_str(out)
+}
+
+pub fn Part.append(mut p: Part, bytes: [u8]) needs { std.sys.Fs } fails { transfusion.Stop } {
+    try { std.sys.Fs.write_at(p.fd, p.at, bytes)? } catch {
+        e => fail transfusion.file_stop("Cannot write ${transfusion.text.shown(p.path)}", e),
+    }
+    p.hash.update(bytes)
+    p.at += bytes.len()
+}
+
+/// Starts over from zero, unless the sender agreed to continue from here.
+pub fn Part.rewind(mut p: Part, from: u64) needs { std.sys.Fs } fails { transfusion.Stop } {
+    if from == p.at { return }
+    try { std.sys.Fs.truncate(p.fd, 0)? } catch {
+        e => fail transfusion.file_stop("Cannot write ${transfusion.text.shown(p.path)}", e),
+    }
+    p.hash.reset()
+    p.at = 0
+}
+
+pub fn Part.close(move p: Part, keep: bool) needs { std.sys.Fs } {
+    let Part { fd, path, moved, .. } = move p
+    if !moved && !keep { let _ = try std.sys.Fs.remove(path) }
+    std.sys.close_quiet(move fd)
+}

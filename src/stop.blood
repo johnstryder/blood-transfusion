@@ -1,0 +1,47 @@
+/// The one failure the program reports. Whatever goes wrong underneath is turned, where it happens,
+/// into a sentence for the person at the terminal, plus a cause for the exit code.
+namespace transfusion
+
+@derive(Eq, Show, Copy)
+pub enum Cause {
+    /// The command line asked for something that cannot be done.
+    Usage,
+    /// The mailbox server, the relay or the other computer could not be reached.
+    Network,
+    /// The two sides did not have the same code.
+    WrongCode,
+    /// Someone said no.
+    Declined,
+    /// The other side misbehaved, or what arrived is not what was sent.
+    Peer,
+    /// Reading or writing files here failed.
+    File,
+}
+
+pub struct Stop {
+    pub cause: Cause,
+    pub message: str,
+}
+
+pub fn stop(cause: Cause, move message: str) -> Stop { Stop { cause, message } }
+
+/// `what` and why the system refused: `Cannot read notes.txt: Permission denied`.
+pub fn file_stop(what: str, err: std.sys.IoError) -> Stop {
+    Stop { cause: .File, message: "$what: ${err.kind.message()}" }
+}
+
+pub fn net_stop(what: str, err: std.sys.IoError) -> Stop {
+    Stop { cause: .Network, message: "$what: ${err.kind.message()}" }
+}
+
+/// The process exit code for `cause`, documented in the README for scripts.
+pub fn Cause.exit_code(cause: Cause) -> u8 {
+    match cause {
+        .Usage => 2,
+        .Network => 3,
+        .WrongCode => 4,
+        .Declined => 5,
+        .Peer => 6,
+        .File => 7,
+    }
+}

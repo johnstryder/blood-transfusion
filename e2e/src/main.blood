@@ -1,0 +1,133 @@
+/// End-to-end tests: real `transfuse` programs moving real files through private servers.
+namespace e2e
+
+@derive(cli.Command)
+@cli.Command(name: "e2e", about: "Test a transfuse program end to end")
+pub enum Task {
+    @cli.Command(help: "Run the tests")
+    Run {
+        @cli.Command(positional: true, help: "The transfuse program to test")
+        transfuse: str,
+        @cli.Command(help: "The reference client, to test against it too", default: "")
+        wormhole: str,
+        @cli.Command(help: "Only tests with this in their name", default: "")
+        only: str,
+        @cli.Command(help: "Show what the programs printed")
+        verbose: bool,
+    },
+    @cli.Command(hidden: true)
+    One {
+        @cli.Command(positional: true)
+        name: str,
+        @cli.Command(positional: true)
+        transfuse: str,
+        @cli.Command(default: "")
+        wormhole: str,
+        @cli.Command()
+        verbose: bool,
+    },
+    @cli.Command(hidden: true)
+    Serve {
+        @cli.Command(positional: true)
+        mailbox: u16,
+        @cli.Command(positional: true)
+        relay: u16,
+        @cli.Command(positional: true)
+        journal: str,
+    },
+}
+
+/// Runs one test here.
+priv fn one(name: str, transfuse: str, wormhole: str, verbose: bool) -> u8 needs { Everything } {
+    for c in all() {
+        if c.name != name { continue }
+        let opened = try World.open(transfuse, wormhole)
+        match move opened {
+            .Err(e) => {
+                std.sys.Stdio.eprintln(e.why)
+                return 1
+            },
+            .Ok(w) => {
+                let ended = try perform(name, mut w)
+                if verbose || ended is .Err(_) { std.sys.Stdio.eprintln(w.log) }
+                World.close(move w)
+                if ended is .Err(e) {
+                    std.sys.Stdio.eprintln(e.why)
+                    return 1
+                }
+                return 0
+            },
+        }
+    }
+    1
+}
+
+/// Runs every test that applies as a program of its own, so a crash or a hang is one failure.
+priv fn run(transfuse: str, wormhole: str, only: str, verbose: bool) -> u8 needs { Everything } fails { std.sys.IoError } {
+    let me = std.sys.Process.self_path()?
+    let program = std.sys.Fs.resolve(transfuse)?
+    let reference = if wormhole.is_empty() { "" } else { std.sys.Fs.resolve(wormhole)? }
+    let ran: u64 = 0
+    let failed: u64 = 0
+    let left_out: u64 = 0
+    for heavy in [false, true] {
+        let names: Vec<str> = []
+        let commands: Vec<std.sys.Command> = []
+        for c in all() {
+            if c.heavy != heavy || !c.name.contains(only) { continue }
+            if c.reference && reference.is_empty() {
+                left_out += 1
+                continue
+            }
+            let cmd = std.sys.command(me)
+            cmd.args = ["one", "--wormhole", reference.clone()]
+            if verbose { cmd.args.push("--verbose") }
+            cmd.args.push(c.name.clone())
+            cmd.args.push(program.clone())
+            cmd.timeout_ns = 150_000_000_000
+            names.push(c.name.clone())
+            commands.push(cmd)
+        }
+        let results = std.sys.run_batch(commands, if heavy { 2 } else { 4 })?
+        for i in 0..results.len() {
+            let ok = results[i].status is .Code(0)
+            ran += 1
+            if !ok { failed += 1 }
+            std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }}  ${names[i]}")
+            if !ok || verbose { std.sys.Stdio.eprintln("${results[i].stdout}${results[i].stderr}${if results[i].timed_out { "took too long" } else { "" }}") }
+        }
+    }
+    let note = if left_out > 0 { "; $left_out need --wormhole and were left out" } else { "" }
+    std.sys.Stdio.eprintln("${ran - failed} of $ran passed$note")
+    if failed == 0 { 0 } else { 1 }
+}
+
+priv fn finish(command: Task) -> u8 needs { Everything } {
+    try {
+        match command {
+            .One { name, transfuse, wormhole, verbose } => one(name, transfuse, wormhole, verbose),
+            .Run { transfuse, wormhole, only, verbose } => run(transfuse, wormhole, only, verbose)?,
+            .Serve { mailbox, relay, journal } => {
+                serve(mailbox, relay, journal)?
+                0
+            },
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(transfusion.file_stop("Cannot go on", e).message)
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live,
+        std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+    } { start() }
+}
+
+priv fn start() -> u8 needs { Everything } {
+    let task = try { cli.try_parse_env_as<Task>("e2e", "e2e")? } catch { usage => return cli.report(usage) }
+    finish(task)
+}

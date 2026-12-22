@@ -1,0 +1,269 @@
+namespace transfusion.receive
+
+priv const SECOND: u64 = 1_000_000_000
+/// Received bytes are gathered up to this much before they are written.
+priv const WRITE_SIZE: u64 = 1_048_576
+/// How long the sender may spend checking what is already here.
+priv const CHECK_NS: u64 = 3_600_000_000_000
+priv const STALL_NS: u64 = 60_000_000_000
+
+pub struct Request {
+    pub code: Option<str>,
+    pub output: Option<str>,
+    pub yes: bool,
+    pub route: transfusion.Route,
+}
+
+priv struct Offer {
+    name: str,
+    folder: bool,
+    /// Bytes that will come through the pipe.
+    len: u64,
+    files: u64,
+    /// Bytes on disk afterwards.
+    bytes: u64,
+}
+
+pub fn run(r: Request) needs { transfusion.Online, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    let code = settle_code(r.code)?
+    let nameplate = transfusion.code.nameplate(code)
+        ?? fail transfusion.stop(.Usage, "That is not a whole code. It looks like 7-crossover-clockwork: a number, then words.")
+    let m = transfusion.mailbox.Mailbox.open(r.route.mailbox, r.route.proxy)?
+    let bond = transfusion.mailbox.Bond.none()
+    let result = try talk(mut m, mut bond, r, code, nameplate)
+    transfusion.wind_up(move m, bond, result)?
+}
+
+/// The code to use. A likely typo is questioned first, because a wrong code cannot be retried.
+priv fn settle_code(given: Option<str>) -> str needs { transfusion.Console } fails { transfusion.Stop } {
+    let typed: str = if given is .Some(c) { c.clone() } else {
+        transfusion.ui.ask("Code: ") ?? fail transfusion.stop(.Usage, "Give the code: transfuse receive 7-crossover-clockwork")
+    }
+    let code = transfusion.code.tidy(typed)
+    if transfusion.ui.can_ask() && transfusion.code.misspelled(code) is .Some(slip) {
+        transfusion.ui.say("\"${transfusion.text.shown(slip.word)}\" is not one of the usual code words.")
+        if transfusion.ui.agree("Did you mean ${slip.suggestion}?") { return slip.suggestion.clone() }
+    }
+    code
+}
+
+priv fn talk(mut m: transfusion.mailbox.Mailbox, mut bond: transfusion.mailbox.Bond, r: Request, code: str, nameplate: str)
+    needs { transfusion.Online, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    m.join(nameplate)?
+    let exchange = m.begin(code)?
+    if m.take_notice() is .Some(motd) { transfusion.ui.say("Message from the server: ${transfusion.text.shown_lines(motd)}") }
+    let theirs = loop (hinted: bool = false) {
+        let deadline = if hinted { transfusion.ui.patience()? } else { std.sys.Clock.now() + 5 * SECOND }
+        if m.wait_for("pake", deadline)? is .Some(msg) { break msg }
+        if !hinted { transfusion.ui.say("Nobody is sending with number $nameplate yet. Check it, or leave this open until they are.") }
+        continue(true)
+    }
+    bond = m.bond(move exchange, theirs)?
+    if r.route.verify { transfusion.ui.say("Fingerprint: ${bond.verifier()}") }
+    let theirs: Option<transfusion.transit.Hints> = .None
+    let offer: Option<Offer> = .None
+    while theirs is .None || offer is .None {
+        let text = m.hear(mut bond, transfusion.ui.patience()?)? ?? continue
+        try {
+            let c = std.json.Cursor.new(text)
+            if c.opt_field("transit")? is .Some(t) { theirs = .Some(transfusion.transit.read_hints(t)?) }
+            if c.opt_field("offer")? is .Some(o) {
+                if o.opt_str("message")? is .Some(message) { return deliver(mut m, mut bond, message)? }
+                offer = .Some(read_offer(o)?)
+            }
+        } catch {
+            std.json.Bad { .. } => fail transfusion.mailbox.unreadable(),
+            s => fail s,
+        }
+    }
+    if theirs is .Some(hints) && offer is .Some(what) { accept(mut m, mut bond, r, what, hints)? }
+}
+
+priv fn deliver(mut m: transfusion.mailbox.Mailbox, mut bond: transfusion.mailbox.Bond, message: str)
+    needs { transfusion.Online, transfusion.Console } fails { transfusion.Stop } {
+    transfusion.ui.event("text", "\"text\":${std.json.encode(message)}")
+    // On a terminal, control characters could rewrite what the user sees; a pipe gets every byte.
+    let out: str = if std.sys.Stdio.is_tty(1) { "${transfusion.text.shown_lines(message)}\n" } else { message.clone() }
+    if !transfusion.Voice.json() {
+        try { std.sys.Stdio.write_out(out)? } catch { e => fail transfusion.file_stop("Cannot write the text", e) }
+    }
+    m.say(mut bond, "{\"answer\":{\"message_ack\":\"ok\"}}")?
+}
+
+priv fn read_offer(o: std.json.Cursor) -> Offer fails { std.json.Bad, transfusion.Stop } {
+    if o.opt_field("file")? is .Some(f) {
+        let len = f.field("filesize")?.as_u64()?
+        return Offer { name: clean(f.field("filename")?.as_str()?, "received-file"), folder: false, len, files: 1, bytes: len }
+    }
+    if o.opt_field("directory")? is .Some(d) {
+        if d.str_or("mode", "")? != "zipfile/deflated" { fail transfusion.mailbox.unreadable() }
+        return Offer {
+            name: clean(d.field("dirname")?.as_str()?, "received-folder"), folder: true, len: d.field("zipsize")?.as_u64()?,
+            files: d.field("numfiles")?.as_u64()?, bytes: d.field("numbytes")?.as_u64()?,
+        }
+    }
+    fail transfusion.mailbox.unreadable()
+}
+
+priv fn clean(offered: str, fallback: str) -> str { transfusion.text.base_name(offered) ?? fallback.clone() }
+
+priv fn Offer.describe(o: Offer) -> str needs { transfusion.Console } {
+    let name = transfusion.ui.bold(transfusion.text.shown(o.name))
+    if o.folder { "$name (${transfusion.text.count(o.files, "file", "files")}, ${transfusion.text.size(o.bytes)})" }
+    else { "$name (${transfusion.text.size(o.bytes)})" }
+}
+
+/// Where the result goes. `exact` when the user named it, so it must not be numbered.
+priv struct Target { path: str, exact: bool }
+
+priv fn choose_target(output: Option<str>, name: str) -> Target needs { std.sys.Fs } fails { transfusion.Stop } {
+    let .Some(out) = output else { return Target { path: name.clone(), exact: false } }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(out))).ok() is .Some(st) {
+        if st.kind is .Dir { return Target { path: std.path.join(out, name), exact: false } }
+        fail transfusion.stop(.File, "${transfusion.text.shown(out)} already exists. Nothing is ever overwritten; choose another name.")
+    }
+    if out.ends_with("/") { fail transfusion.stop(.File, "There is no folder ${transfusion.text.shown(out)}.") }
+    Target { path: out.clone(), exact: true }
+}
+
+priv fn accept(
+    mut m: transfusion.mailbox.Mailbox, mut bond: transfusion.mailbox.Bond, r: Request, offer: Offer, hints: transfusion.transit.Hints,
+) needs { transfusion.Online, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    let target = choose_target(r.output, offer.name)?
+    transfusion.ui.event("offer", "\"name\":${std.json.encode(transfusion.text.shown(offer.name))},\"folder\":${offer.folder},\"files\":${offer.files},\"bytes\":${offer.bytes}")
+    if r.yes { transfusion.ui.say("Receiving ${offer.describe()}.") }
+    else if !transfusion.ui.can_ask() {
+        transfusion.ui.say("They are sending ${offer.describe()}.")
+        fail transfusion.stop(.Declined, "Nobody is here to say yes. Use --yes to accept without asking.")
+    } else if !transfusion.ui.agree("Receive ${offer.describe()}?") { fail transfusion.stop(.Declined, "Declined.") }
+
+    let part = Part.open(target.path, offer.len, bond.resumes)?
+    let result = try fetch(mut m, mut bond, r.route, offer, hints, target, mut part)
+    // Without resuming on the other end, a partial file is only litter. So is a whole one that is
+    // unusable: there is nothing left to continue, and the same bytes would fail again.
+    let unusable = if result is .Err(s) { s.cause is .Peer && part.at == offer.len } else { false }
+    let keep = result is .Err(_) && bond.resumes && part.at > 0 && !unusable
+    if result is .Err(s) {
+        let at = part.at
+        Part.close(move part, keep)
+        let again = if keep { "\nKept the first ${transfusion.text.size(at)}. Have them send it again, then receive in the same folder to continue." } else { "" }
+        fail transfusion.stop(s.cause, "${s.message}$again")
+    }
+    Part.close(move part, false)
+}
+
+priv fn fetch(
+    mut m: transfusion.mailbox.Mailbox, mut bond: transfusion.mailbox.Bond, route: transfusion.Route, offer: Offer,
+    hints: transfusion.transit.Hints, target: Target, mut part: Part,
+) needs { transfusion.Online, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    let door = transfusion.transit.Door.open(route.direct)
+    let ours = transfusion.transit.Hints { direct: door.hints.clone(), relays: [route.relay.clone()] }
+    let resume = if part.at > 0 { ",\"resume\":{\"offset\":${part.at},\"sha256\":\"${part.digest()}\"}" } else { "" }
+    let told = try {
+        m.say(mut bond, transfusion.transit.offer(ours))?
+        m.say(mut bond, "{\"answer\":{\"file_ack\":\"ok\"$resume}}")?
+    }
+    if told is .Err(s) {
+        transfusion.transit.Door.close(move door)
+        fail transfusion.stop(s.cause, s.message.clone())
+    }
+    let theirs = if route.direct { hints.clone() } else { transfusion.transit.Hints { direct: [], relays: hints.relays.clone() } }
+    let path = transfusion.transit.connect(move door, bond.transit_key(), false, theirs, transfusion.transit.relays(route.relay, theirs))?
+    defer transfusion.transit.Path.close(move path)
+    path.announce()
+    if part.at > 0 { part.rewind(read_start(mut path.pipe, part.at)?)? }
+    let streamed = try stream(mut path.pipe, offer, mut part)
+    if streamed is .Err(s) {
+        // If they stopped on purpose, their reason is worth more than "connection lost".
+        if s.cause is .Network { let _ = m.hear(mut bond, std.sys.Clock.now() + 2 * SECOND)? }
+        fail transfusion.stop(s.cause, s.message.clone())
+    }
+    let saved = if offer.folder { unpack(offer, target, part)? } else { keep_file(target, mut part)? }
+    path.pipe.send("{\"ack\":\"ok\",\"sha256\":\"${part.digest()}\"}")?
+    transfusion.ui.tell(
+        "Saved ${transfusion.ui.bold(transfusion.text.shown(saved))}. The checksum matches what was sent.", "saved",
+        "\"path\":${std.json.encode(saved)}",
+    )
+}
+
+/// Where the sender decided to start: at our offset, or at zero if what we have does not match.
+priv fn read_start(mut pipe: transfusion.pipe.Pipe, offset: u64) -> u64 needs { std.sys.Net, std.sys.Poll } fails { transfusion.Stop } {
+    let first = std.bytes.Bytes.new()
+    pipe.receive(mut first, CHECK_NS)?
+    let from = try { std.json.Cursor.new(first).field("resume_from")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail transfusion.mailbox.unreadable(),
+    }
+    if from != 0 && from != offset { fail transfusion.mailbox.unreadable() }
+    from
+}
+
+priv fn stream(mut pipe: transfusion.pipe.Pipe, offer: Offer, mut part: Part)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    if part.at > 0 { transfusion.ui.say("Continuing after the first ${transfusion.text.size(part.at)}.") }
+    let progress = transfusion.ui.Progress.start(offer.len, part.at)
+    let buffer = std.bytes.Bytes.with_capacity(WRITE_SIZE + 65_536)
+    let result = try {
+        while part.at + buffer.len() < offer.len {
+            let n = pipe.receive(mut buffer, STALL_NS)?
+            if n > offer.len - part.at - (buffer.len() - n) {
+                fail transfusion.stop(.Peer, "The other side sent more than it announced.")
+            }
+            progress.add(n)
+            if buffer.len() >= WRITE_SIZE {
+                part.append(buffer)?
+                buffer.clear()
+            }
+        }
+    }
+    progress.stop()
+    // Whatever arrived intact is worth keeping, even if the connection then broke.
+    if result is .Ok(_) || part.at + buffer.len() <= offer.len { part.append(buffer)? }
+    if result is .Err(s) { fail transfusion.stop(s.cause, s.message.clone()) }
+    transfusion.ui.tell("Received ${progress.summary()}.", "checking", "")
+}
+
+/// The first free name: `photo.jpg`, `photo-2.jpg`, `photo-3.jpg`, ...
+priv fn free_name(target: Target) -> str needs { std.sys.Fs } fails { transfusion.Stop } {
+    let path = target.path.clone()
+    let n: u64 = 2
+    while (try std.sys.Fs.exists(path)).ok() ?? true {
+        if target.exact || n > 9999 {
+            fail transfusion.stop(.File, "${transfusion.text.shown(target.path)} already exists. Nothing is ever overwritten; choose another name.")
+        }
+        let slash = std.bytes.rfind_byte(target.path, '/')
+        let from = if slash is .Some(at) { at + 1 } else { 0 }
+        path = "${target.path[0..from]}${transfusion.text.numbered(target.path[from..], n)}"
+        n += 1
+    }
+    path
+}
+
+priv fn keep_file(target: Target, mut part: Part) -> str needs { std.sys.Fs } fails { transfusion.Stop } {
+    let to = free_name(target)?
+    try {
+        std.sys.Fs.sync(part.fd, .Ordered)?
+        std.sys.Fs.rename(part.path, to)?
+    } catch { e => fail transfusion.file_stop("Cannot save ${transfusion.text.shown(to)}", e) }
+    part.moved = true
+    to
+}
+
+/// Unpacks into a private folder first, so a failure never leaves half a folder under the real name.
+priv fn unpack(offer: Offer, target: Target, part: Part) -> str
+    needs { std.sys.Fs, std.sys.Random, transfusion.Console } fails { transfusion.Stop } {
+    transfusion.ui.say("Unpacking ${transfusion.text.count(offer.files, "file", "files")}…")
+    let work = "${target.path}.${std.enc.hex_str(transfusion.random_bytes(4)?)}.unpacking"
+    try { std.sys.Fs.create_dir_mode(work, 0o700)? } catch {
+        e => fail transfusion.file_stop("Cannot create ${transfusion.text.shown(work)}", e),
+    }
+    errdefer { let _ = try std.sys.Fs.remove_tree(work) }
+    transfusion.unpack.unpack(part.fd, offer.len, work, offer.bytes)?
+    let to = free_name(target)?
+    try {
+        std.sys.Fs.rename(work, to)?
+        let made = std.sys.Fs.open(to, .Read)?
+        defer std.sys.close_quiet(move made)
+        std.sys.set_file_mode(made, 0o755)?
+    } catch { e => fail transfusion.file_stop("Cannot save ${transfusion.text.shown(to)}", e) }
+    "$to/"
+}

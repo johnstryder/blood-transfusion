@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/transfusion
+/transfuse
+/transfuse-e2e
+/app/target/
+/*.tar.gz

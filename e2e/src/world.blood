@@ -1,0 +1,274 @@
+/// A place for one test: a folder of its own, private servers, and ways to run `transfuse` there.
+namespace e2e
+
+pub bundle Everything = {
+    transfusion.Online, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process,
+}
+
+/// Why a test failed.
+pub struct Wrong { pub why: str }
+
+priv const LIMIT_NS: u64 = 60_000_000_000
+priv const MS: u64 = 1_000_000
+
+pub linear struct World {
+    dir: str,
+    /// `transfuse`, and the reference client when there is one.
+    transfuse: str,
+    wormhole: str,
+    server: Option<std.sys.IoChild>,
+    /// Everything started, until it has ended.
+    programs: Vec<Option<std.sys.IoChild>>,
+    mail_port: u16,
+    relay_port: u16,
+    /// What every program printed, for when something goes wrong.
+    log: str,
+}
+
+/// How a program ended and what it said on either stream.
+pub struct Ran { code: i64, out: str, err: str }
+
+priv fn broken(e: std.sys.IoError, doing: str) -> Wrong { Wrong { why: "$doing: ${transfusion.file_stop("", e).message}" } }
+
+pub fn expect(ok: bool, what: str) fails { Wrong } { if !ok { fail Wrong { why: "expected $what" } } }
+
+pub fn World.open(transfuse: str, wormhole: str) -> World needs { Everything } fails { Wrong } {
+    let name = std.enc.hex_str(std.sys.Random.bytes(6) ?? [])
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = "$base/transfuse-e2e-$name"
+    try { std.sys.Fs.make_dir_all("$dir/to")? } catch { e => fail broken(e, "making $dir") }
+    let w = World {
+        dir, transfuse: transfuse.clone(), wormhole: wormhole.clone(), server: .None,
+        programs: Vec.new_linear<Option<std.sys.IoChild>>(), mail_port: 0, relay_port: 0, log: "",
+    }
+    let started = try w.start_servers()
+    if started is .Err(e) {
+        World.close(move w)
+        fail Wrong { why: e.why.clone() }
+    }
+    w
+}
+
+priv fn abort(move p: Option<std.sys.IoChild>) needs { Everything } { if move p is .Some(c) { std.sys.IoChild.abort(move c) } }
+
+pub fn World.close(move w: World) needs { Everything } {
+    let World { dir, server, programs, .. } = move w
+    Vec.drain_with(move programs) { move p => abort(move p) }
+    if move server is .Some(s) { std.sys.IoChild.abort(move s) }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+pub fn World.start_servers(mut w: World) needs { Everything } fails { Wrong } {
+    let me = try { std.sys.Process.self_path()? } catch { e => fail broken(e, "finding this program") }
+    let c = std.sys.command(me)
+    c.args = ["serve", "${w.mail_port}", "${w.relay_port}", "${w.dir}/journal"]
+    let said = std.bytes.Bytes.new()
+    try {
+        let s = std.sys.spawn_io(c, std.sys.SpawnOptions.piped())?
+        let heard = try s.read_stdout_within(mut said, 10_000 * MS)
+        let none = std.mem.replace(mut w.server, .Some(s))
+        if move none is .Some(old) { std.sys.IoChild.abort(move old) }
+        heard?
+    } catch { e => fail broken(e, "starting the servers") }
+    let ports = std.text.from_utf8_lossy(said).trim().split(" ")
+    expect(ports.len() == 2, "two ports from the servers")?
+    w.mail_port = (std.text.parse_u64(ports[0]) ?? 0).to_u16()
+    w.relay_port = (std.text.parse_u64(ports[1]) ?? 0).to_u16()
+}
+
+pub fn World.stop_servers(mut w: World) needs { Everything } {
+    if move w.server.take() is .Some(s) { std.sys.IoChild.abort(move s) }
+}
+
+pub fn World.mailbox(w: World) -> str { "ws://127.0.0.1:${w.mail_port}/v1" }
+
+pub fn World.env(w: World) -> Vec<str> needs { std.sys.Env } {
+    [
+        "PATH=${std.sys.Env.var("PATH") ?? ""}", "HOME=${w.dir}", "PYTHONUTF8=1", "TERM=xterm",
+        "TRANSFUSE_MAILBOX=${w.mailbox()}", "TRANSFUSE_RELAY=tcp:127.0.0.1:${w.relay_port}",
+    ]
+}
+
+/// Starts a program in `folder` with nobody at the keyboard, and gives its number.
+pub fn World.start(mut w: World, program: str, args: Vec<str>, folder: str) -> u64 needs { Everything } fails { Wrong } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.cwd = "${w.dir}$folder"
+    c.env = .Some(w.env())
+    c.timeout_ns = LIMIT_NS
+    try { w.programs.push_linear(.Some(std.sys.spawn_io(c, std.sys.SpawnOptions.piped())?)) } catch {
+        e => fail broken(e, "starting $program"),
+    }
+    w.programs.len() - 1
+}
+
+/// Kills a program, as if the power went.
+pub fn World.kill(mut w: World, i: u64) needs { Everything } { abort(w.programs[i].take()) }
+
+/// What program `i` says on standard error, or output if `out`, up to and including `word`.
+pub fn World.hear(mut w: World, i: u64, out: bool, word: str, seconds: u64) -> str needs { Everything } {
+    let said = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + seconds * 1000 * MS
+    while !std.text.from_utf8_lossy(said).contains(word) && std.sys.Clock.now() < deadline {
+        let child = w.programs[i].take()
+        let more: u64 = 0
+        if move child is .Some(c) {
+            let left = deadline - std.sys.Clock.now()
+            more = if out { c.read_stdout_within(mut said, left) ?? 0 } else { c.read_stderr_within(mut said, left) ?? 0 }
+            let none = std.mem.replace(mut w.programs[i], .Some(c))
+            abort(move none)
+        }
+        if more == 0 { break }
+    }
+    std.text.from_utf8_lossy(said)
+}
+
+/// Types `line` to program `i`.
+pub fn World.type_in(mut w: World, i: u64, line: str) needs { Everything } fails { Wrong } {
+    if move w.programs[i].take() is .Some(c) {
+        let wrote = try c.write_all(line)
+        let none = std.mem.replace(mut w.programs[i], .Some(c))
+        abort(move none)
+        if wrote is .Err(e) { fail broken(e, "typing") }
+    }
+}
+
+/// Waits for a program to end.
+pub fn World.end(mut w: World, i: u64) -> Ran needs { Everything } fails { Wrong } {
+    let .Some(p) = move w.programs[i].take() else { fail Wrong { why: "that program is gone" } }
+    let o = try { std.sys.IoChild.close(move p)? } catch { e => fail broken(e, "waiting for a program") }
+    let code: i64 = match o.status {
+        .Code(c) => c.to_i64(),
+        .Signal(n) => -(n.to_i64()),
+        .Unknown => -999,
+    }
+    w.log.push("--- exit $code\n${o.stdout}${o.stderr}\n")
+    Ran { code, out: o.stdout.clone(), err: o.stderr.clone() }
+}
+
+/// `transfuse send` or `wormhole send`, with the test's code.
+pub fn World.sender(mut w: World, reference: bool, args: Vec<str>) -> u64 needs { Everything } fails { Wrong } {
+    if reference {
+        let all: Vec<str> = [
+            "--relay-url=${w.mailbox()}", "--transit-helper=tcp:127.0.0.1:${w.relay_port}", "send", "--hide-progress", "--code", CODE,
+        ]
+        for a in args { all.push(a.clone()) }
+        return w.start(w.wormhole, all, "")?
+    }
+    let all: Vec<str> = ["send", "--code", CODE]
+    for a in args { all.push(a.clone()) }
+    w.start(w.transfuse, all, "")?
+}
+
+/// `transfuse receive` or `wormhole receive`, in the folder `to`.
+pub fn World.receiver(mut w: World, reference: bool, args: Vec<str>, code: str) -> u64 needs { Everything } fails { Wrong } {
+    if reference {
+        let all: Vec<str> = [
+            "--relay-url=${w.mailbox()}", "--transit-helper=tcp:127.0.0.1:${w.relay_port}", "receive", "--accept-file", "--hide-progress",
+        ]
+        for a in args { all.push(a.clone()) }
+        all.push(code.clone())
+        return w.start(w.wormhole, all, "/to")?
+    }
+    let all: Vec<str> = ["receive"]
+    for a in args { all.push(a.clone()) }
+    all.push(code.clone())
+    w.start(w.transfuse, all, "/to")?
+}
+
+pub const CODE: str = "7-crossover-clockwork"
+
+/// Runs both ends and gives how each ended: the sender, then the receiver.
+pub fn World.both(mut w: World, send: Vec<str>, receive: Vec<str>) -> (Ran, Ran) needs { Everything } fails { Wrong } {
+    let s = w.sender(false, send)?
+    let r = w.receiver(false, receive, CODE)?
+    let r_end = w.end(r)?
+    (w.end(s)?, r_end)
+}
+
+// Files
+
+pub fn World.folder(w: World, name: str) needs { std.sys.Fs } fails { Wrong } {
+    try { std.sys.Fs.make_dir_all("${w.dir}/$name")? } catch { e => fail broken(e, "making $name") }
+}
+
+pub fn World.write(w: World, name: str, content: [u8]) needs { std.sys.Fs } fails { Wrong } {
+    try { std.sys.Fs.write_atomic("${w.dir}/$name", content)? } catch { e => fail broken(e, "writing $name") }
+}
+
+/// A file of `size` bytes that do not repeat.
+pub fn World.noise(w: World, name: str, size: u64) needs { std.sys.Fs, std.sys.Random } fails { Wrong } {
+    let block = std.bytes.Bytes.new()
+    block.push_bytes(std.sys.Random.bytes(1_048_576) ?? [])
+    try {
+        let fd = std.sys.Fs.open("${w.dir}/$name", .CreateNew)?
+        defer std.sys.close_quiet(move fd)
+        let at: u64 = 0
+        while at < size {
+            for i in 0u64..8 { block.set(i, ((at >> (8 * i)) & 0xff).to_u8()) }
+            let n = std.num.min(size - at, block.len())
+            std.sys.Fs.write_all(fd, block.view_range(0, n))?
+            at += n
+        }
+    } catch { e => fail broken(e, "writing $name") }
+}
+
+pub fn World.size(w: World, name: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat("${w.dir}/$name")).ok()?
+    .Some(st.len)
+}
+
+pub fn World.text(w: World, name: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("${w.dir}/$name")
+    read ?? "(unreadable)"
+}
+
+/// Everything under `name`, sorted: folders with a slash, files with size and checksum.
+pub fn World.tree(w: World, name: str) -> Vec<str> needs { std.sys.Fs } fails { Wrong } {
+    let out: Vec<str> = []
+    walk("${w.dir}/$name", "", mut out)?
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Just the names in one folder, sorted.
+pub fn World.names(w: World, name: str) -> Vec<str> needs { std.sys.Fs } fails { Wrong } {
+    let l = try { std.sys.Fs.list_lossless("${w.dir}/$name")? } catch { e => fail broken(e, "listing $name") }
+    let out = [e.name.clone() for e in l.entries if e.name != "." && e.name != ".."]
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+priv fn walk(dir: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } fails { Wrong } {
+    let l = try { std.sys.Fs.list_lossless(dir)? } catch { e => fail broken(e, "listing $dir") }
+    for e in l.entries {
+        if e.name == "." || e.name == ".." { continue }
+        let path = "$dir/${e.name}"
+        match e.kind {
+            .Dir => {
+                out.push("$under${e.name}/")
+                walk(path, "$under${e.name}/", mut out)?
+            },
+            .File => out.push("$under${e.name} ${digest(path)?}"),
+            _ => out.push("$under${e.name} (special)"),
+        }
+    }
+}
+
+/// Size, whether it can be run, and checksum of a file.
+priv fn digest(path: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        let hash = std.crypto.Sha256.new()
+        let piece = std.bytes.Bytes.new()
+        let at: u64 = 0
+        while std.sys.Fs.read_at(fd, at, 1_048_576, mut piece)? > 0 {
+            hash.update(piece)
+            at += piece.len()
+            piece.clear()
+        }
+        "$at ${st.mode.to_u32() & 0o100 != 0} ${std.enc.hex_str(hash.finish())}"
+    } catch { e => fail broken(e, "reading $path") }
+}

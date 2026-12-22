@@ -1,0 +1,26 @@
+[package]
+name = "blood-transfusion"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Desktop window for transfuse, on Rune"
+license = "MIT"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "da06ea19e97f6a27b82e6b73c3b68a0603234b12" }
+rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "da06ea19e97f6a27b82e6b73c3b68a0603234b12", default-features = false, features = ["extra-widgets"] }
+serde_json = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[lints.rust]
+unsafe_code = "forbid"

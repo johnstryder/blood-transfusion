@@ -1,0 +1,114 @@
+/// A sender that holds the right code and means harm: archives and offers no honest one makes.
+namespace e2e
+
+/// 5000 zero bytes, deflated, and their checksum.
+priv const ZEROS: str = "edc13101000000c2a0f54f6d0a3fa00000000080b701"
+priv const ZEROS_CRC: u32 = 0xd8e50ea8
+
+/// One file in a made-up archive, stored unless `deflated`. What the archive claims may be a lie.
+pub struct Item {
+    name: str,
+    data: str = "x",
+    mode: u32 = 0o100644,
+    deflated: bool = false,
+    claimed_len: Option<u64> = .None,
+    crc: Option<u32> = .None,
+}
+
+priv fn copy(bytes: [u8]) -> Vec<u8> { std.slice.to_vec(bytes) }
+
+pub fn archive(items: Vec<Item>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    for i in items {
+        let body: Vec<u8> = if i.deflated { std.enc.hex_decode_vec(ZEROS) ?? [] } else { copy(i.data) }
+        let len = i.claimed_len ?? (if i.deflated { 5000u64 } else { body.len() })
+        let crc = i.crc ?? (if i.deflated { ZEROS_CRC } else { std.hash.crc32(i.data) })
+        let at = out.len()
+        out.push_u32_le(0x04034b50)
+        list.push_u32_le(0x02014b50)
+        list.push_u16_le(0x0314)
+        let shared = shared_header(i, body.len(), len, crc)
+        out.push_bytes(shared)
+        list.push_bytes(shared)
+        list.push_u16_le(0)
+        list.push_u16_le(0)
+        list.push_u16_le(0)
+        list.push_u32_le(i.mode << 16)
+        list.push_u32_le(at.to_u32())
+        list.push_str(i.name)
+        out.push_str(i.name)
+        out.push_bytes(body)
+    }
+    let central_at = out.len()
+    out.push_bytes(list)
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(items.len().to_u16())
+    out.push_u16_le(items.len().to_u16())
+    out.push_u32_le(list.len().to_u32())
+    out.push_u32_le(central_at.to_u32())
+    out.push_u16_le(0)
+    out
+}
+
+/// The fields a local header and the central directory have in common.
+priv fn shared_header(i: Item, packed: u64, len: u64, crc: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(20)
+    b.push_u16_le(0x0800)
+    b.push_u16_le(if i.deflated { 8 } else { 0 })
+    b.push_u32_le(0x00210000)
+    b.push_u32_le(crc)
+    b.push_u32_le(packed.to_u32())
+    b.push_u32_le(len.to_u32())
+    b.push_u16_le(i.name.len().to_u16())
+    b.push_u16_le(0)
+    b
+}
+
+pub fn folder_offer(size: u64) -> str {
+    "{\"offer\":{\"directory\":{\"mode\":\"zipfile/deflated\",\"dirname\":\"d\",\"zipsize\":$size,\"numbytes\":1000,\"numfiles\":1}}}"
+}
+
+pub fn file_offer(name: str, size: u64) -> str { "{\"offer\":{\"file\":{\"filename\":${std.json.encode(name)},\"filesize\":$size}}}" }
+
+/// Makes `offer`, then sends `payload` whatever the offer said, to one `transfuse receive -y`.
+pub fn World.attack(mut w: World, offer: str, payload: [u8]) -> Ran needs { Everything } fails { Wrong } {
+    let r = w.receiver(false, ["-y"], CODE)?
+    // The receiver judges the attack; how it looks from this side does not matter.
+    let _ = try press(w.mailbox(), offer, payload)
+    w.end(r)?
+}
+
+priv fn press(url: str, offer: str, payload: [u8]) needs { transfusion.Online } fails { transfusion.Stop } {
+    let m = transfusion.mailbox.Mailbox.open(url, .None)?
+    defer transfusion.mailbox.Mailbox.close(move m, "happy")
+    m.join("7")?
+    let x = m.begin(CODE)?
+    let theirs = m.wait_for("pake", std.u64.MAX)? ?? return
+    let bond = m.bond(move x, theirs)?
+    let door = transfusion.transit.Door.open(true)
+    let hints = transfusion.transit.Hints { direct: door.hints.clone(), relays: [] }
+    let ready: Result<(), transfusion.Stop> = try {
+        m.say(mut bond, transfusion.transit.offer(hints))?
+        m.say(mut bond, offer)?
+        let yes = false
+        while !yes { yes = (m.hear(mut bond, std.sys.Clock.now() + 20_000_000_000)? ?? "file_ack").contains("file_ack") }
+    }
+    if ready is .Err(_) {
+        transfusion.transit.Door.close(move door)
+        return
+    }
+    let nobody = transfusion.transit.Hints { direct: [], relays: [] }
+    let path = transfusion.transit.connect(move door, bond.transit_key(), true, nobody, [])?
+    defer transfusion.transit.Path.close(move path)
+    let at: u64 = 0
+    while at < payload.len() {
+        let n = std.num.min(payload.len() - at, transfusion.pipe.CHUNK)
+        path.pipe.send(payload[at..at + n])?
+        at += n
+    }
+    let reply = std.bytes.Bytes.new()
+    let _ = path.pipe.receive(mut reply, 20_000_000_000)?
+}

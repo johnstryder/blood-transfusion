@@ -1,0 +1,85 @@
+/// Symmetric SPAKE2, compatible with python-spake2 and every magic-wormhole client.
+///
+/// Turns a short code both people know into a strong shared key. Someone in the middle gets one
+/// guess at the code per attempt, and a wrong guess makes the transfer fail visibly.
+namespace transfusion.spake2
+
+/// The first byte of every symmetric message.
+priv const SIDE: u8 = 'S'
+/// A message is the side byte and one group element.
+pub const MESSAGE_LEN: u64 = 33
+/// Random bytes `start` consumes: twice the order's width, so reducing leaves no usable bias.
+pub const ENTROPY_LEN: u64 = 64
+
+@derive(Eq, Show, Copy)
+pub enum Refused {
+    /// Not a symmetric SPAKE2 message of the right length.
+    Malformed,
+    /// The peer's element is not a usable member of the group.
+    BadElement,
+    /// Our own message came back to us.
+    Reflected,
+}
+
+/// Our half of an exchange, waiting for the peer's message.
+pub struct Exchange {
+    priv password: std.bytes.Bytes
+    priv identity: std.bytes.Bytes
+    priv blind: transfusion.curve.Scalar
+    priv secret: transfusion.curve.Scalar
+    priv sent: [u8; 32]
+}
+
+/// Starts an exchange over `password` for application `identity`.
+pub fn start(password: str, identity: str, entropy: [u8]) -> Exchange fails { std.crypto.HkdfError } requires entropy.len == 64 {
+    let wide = std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(b"", password), "SPAKE2 pw", 48)?
+    let blind = transfusion.curve.Scalar.from_be_bytes(wide)
+    let secret = transfusion.curve.Scalar.from_be_bytes(entropy)
+    let element = transfusion.curve.BASE.times(secret).plus(transfusion.curve.BLIND.times(blind))
+    let pw = std.bytes.Bytes.new()
+    pw.push_str(password)
+    let id = std.bytes.Bytes.new()
+    id.push_str(identity)
+    Exchange { password: pw, identity: id, blind, secret, sent: element.to_bytes() }
+}
+
+/// The message to send to the peer.
+pub fn Exchange.message(x: Exchange) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(MESSAGE_LEN)
+    out.push_byte(SIDE)
+    out.push_bytes(x.sent)
+    out
+}
+
+/// Whether `a` sorts before `b`, byte by byte. Both are public.
+priv fn before(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0u64..32 {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// Combines the peer's message into the shared key. Both sides get the same key only if they
+/// started from the same password; nothing here reveals whether they did.
+pub fn Exchange.finish(move x: Exchange, inbound: [u8]) -> [u8; 32] fails { Refused } {
+    if inbound.len() != MESSAGE_LEN || inbound[0] != SIDE { fail Refused.Malformed }
+    let theirs: [u8; 32] = [0; 32]
+    for i in 0u64..32 { theirs[i] = inbound[i + 1] }
+    if std.crypto.ct_eq(theirs, x.sent) { fail Refused.Reflected }
+    let element = try { transfusion.curve.Point.from_bytes(theirs)? } catch { _ => fail Refused.BadElement }
+    let shared = element.plus(transfusion.curve.BLIND.times(x.blind.negate())).times(x.secret).to_bytes()
+
+    let transcript = std.bytes.Bytes.with_capacity(160)
+    transcript.push_bytes(std.crypto.sha256(x.password))
+    transcript.push_bytes(std.crypto.sha256(x.identity))
+    // Neither side knows which of them is "first", so the messages go in sorted order.
+    if before(theirs, x.sent) {
+        transcript.push_bytes(theirs)
+        transcript.push_bytes(x.sent)
+    } else {
+        transcript.push_bytes(x.sent)
+        transcript.push_bytes(theirs)
+    }
+    transcript.push_bytes(shared)
+    std.crypto.sha256(transcript)
+}

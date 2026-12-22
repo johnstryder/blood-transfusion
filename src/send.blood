@@ -1,0 +1,260 @@
+namespace transfusion.send
+
+/// How long the other side may take over its final checks, which for a folder include unpacking it.
+priv const FINISH_NS: u64 = 3_600_000_000_000
+
+priv enum Cargo {
+    Text { text: str },
+    File { name: str, found: transfusion.source.Found },
+    Folder { name: str, found: transfusion.source.Found, len: u64 },
+}
+
+pub struct Request {
+    pub paths: Vec<str>,
+    pub text: Option<str>,
+    pub code: Option<str>,
+    pub words: u8,
+    pub route: transfusion.Route,
+}
+
+/// Works out what `r` asks to send, with every complaint about files made here, before anyone waits.
+priv fn load(r: Request) -> Cargo needs { std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    if r.text is .Some(t) {
+        if r.paths.len() > 0 { fail transfusion.stop(.Usage, "Send either --text or files, not both.") }
+        let text = if t == "-" { read_input()? } else { t.clone() }
+        if text.len() > 65_536 { fail transfusion.stop(.Usage, "Text is limited to 64 kB. Save it as a file and send that.") }
+        return .Text(text)
+    }
+    if r.paths.len() == 0 { fail transfusion.stop(.Usage, "Nothing to send. Name a file or folder, or use --text.") }
+    if r.paths.len() == 1 {
+        let name = name_of(r.paths[0])?
+        if !transfusion.source.is_folder(r.paths[0])? { return .File { name, found: transfusion.source.find_file(r.paths[0])? } }
+        return folder(name, transfusion.source.find_all([(r.paths[0].clone(), "")])?)
+    }
+    let roots: Vec<(str, str)> = []
+    for p in r.paths {
+        let name = name_of(p)?
+        for other in roots {
+            if other.1 == name { fail transfusion.stop(.Usage, "Two of those are called ${transfusion.text.shown(name)}. Send them separately.") }
+        }
+        roots.push((p.clone(), name))
+    }
+    folder("${roots.len()}-items", transfusion.source.find_all(roots)?)
+}
+
+priv fn folder(name: str, move found: transfusion.source.Found) -> Cargo {
+    let len = transfusion.source.archive_len(found.entries)
+    .Folder { name: name.clone(), found, len }
+}
+
+priv fn read_input() -> str needs { transfusion.Console } fails { transfusion.Stop } {
+    let all = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut all)? > 0 && all.len() <= 65_536 { }
+        std.bytes.Bytes.into_str(move all)?
+    } catch {
+        std.sys.IoError { .. } => fail transfusion.stop(.File, "Cannot read standard input."),
+        std.Malformed { .. } => fail transfusion.stop(.Usage, "Standard input is not text."),
+    }
+}
+
+/// The name to offer for `path`; `.` and `..` get their real names.
+priv fn name_of(path: str) -> str needs { std.sys.Fs } fails { transfusion.Stop } {
+    let full = try { std.sys.Fs.resolve(path)? } catch {
+        e => fail transfusion.file_stop("Cannot read ${transfusion.text.shown(path)}", e),
+    }
+    let given = transfusion.text.base_name(path)
+    let name = given ?? (transfusion.text.base_name(full) ?? "files")
+    name
+}
+
+priv fn Cargo.describe(c: Cargo) -> str needs { transfusion.Console } {
+    match c {
+        .Text(t) => "text (${transfusion.text.size(t.len())})",
+        .File { name, found } => "${transfusion.ui.bold(transfusion.text.shown(name))} (${transfusion.text.size(found.bytes)})",
+        .Folder { name, found, .. } =>
+            "${transfusion.ui.bold(transfusion.text.shown(name))} (${transfusion.text.count(found.files, "file", "files")}, ${transfusion.text.size(found.bytes)})",
+    }
+}
+
+priv fn Cargo.offer(c: Cargo) -> str {
+    match c {
+        .Text(t) => "{\"offer\":{\"message\":${std.json.encode(t)}}}",
+        .File { name, found } => "{\"offer\":{\"file\":{\"filename\":${std.json.encode(name)},\"filesize\":${found.bytes}}}}",
+        .Folder { name, found, len } => "{\"offer\":{\"directory\":{\"mode\":\"zipfile/deflated\",\"dirname\":${std.json.encode(name)},\"zipsize\":$len,\"numbytes\":${found.bytes},\"numfiles\":${found.files}}}}",
+    }
+}
+
+pub fn run(r: Request) needs { transfusion.Online, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    let cargo = load(r)?
+    if r.code is .Some(code) && transfusion.code.nameplate(code) is .None {
+        fail transfusion.stop(.Usage, "A code is a number, a dash and something hard to guess, such as 42-our-secret-words.")
+    }
+    if r.words == 0 || r.words > 16 { fail transfusion.stop(.Usage, "--words takes 1 to 16.") }
+    match cargo {
+        .Folder { found, .. } => for s in found.skipped { transfusion.ui.say("Skipping $s: only files and folders can be sent.") },
+        _ => (),
+    }
+    let m = transfusion.mailbox.Mailbox.open(r.route.mailbox, r.route.proxy)?
+    let bond = transfusion.mailbox.Bond.none()
+    let result = try talk(mut m, mut bond, r, cargo)
+    transfusion.wind_up(move m, bond, result)?
+}
+
+priv fn talk(mut m: transfusion.mailbox.Mailbox, mut bond: transfusion.mailbox.Bond, r: Request, cargo: Cargo)
+    needs { transfusion.Online, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    let code: str = if r.code is .Some(own) { own.clone() } else {
+        let nameplate = m.allocate()?
+        "$nameplate-${transfusion.code.random_words(transfusion.random_bytes(r.words.to_u64())?)}"
+    }
+    m.join(transfusion.code.nameplate(code) ?? "")?
+    let exchange = m.begin(code)?
+    if m.take_notice() is .Some(motd) { transfusion.ui.say("Message from the server: ${transfusion.text.shown_lines(motd)}") }
+    transfusion.ui.tell(
+        "Sending ${cargo.describe()}. On the other computer, run:\n\n    transfuse receive ${transfusion.ui.bold(code)}\n\nWaiting for them. Keep this open.",
+        "code", "\"code\":${std.json.encode(code)},\"what\":${std.json.encode(cargo.describe())}",
+    )
+    let theirs = loop {
+        if m.wait_for("pake", transfusion.ui.patience()?)? is .Some(msg) { break msg }
+    }
+    bond = m.bond(move exchange, theirs)?
+    if r.route.verify {
+        transfusion.ui.say("Fingerprint: ${bond.verifier()}")
+        if transfusion.ui.can_ask() && !transfusion.ui.agree("Is it the same on the other side?") {
+            fail transfusion.stop(.Declined, "Stopped: the fingerprints differ, so someone may be in between.")
+        }
+    }
+    match cargo {
+        .Text(_) => {
+            m.say(mut bond, cargo.offer())?
+            loop {
+                let answer = m.hear(mut bond, transfusion.ui.patience()?)? ?? continue
+                if acknowledged(answer, "message_ack") { break }
+            }
+            transfusion.ui.say("Delivered.")
+        },
+        .File { found, .. } => ship(mut m, mut bond, r.route, cargo, transfusion.source.Source.new(found.entries, true), found.bytes)?,
+        .Folder { found, len, .. } => ship(mut m, mut bond, r.route, cargo, transfusion.source.Source.new(found.entries, false), len)?,
+    }
+}
+
+priv fn acknowledged(message: str, key: str) -> bool {
+    try {
+        let answer = std.json.Cursor.new(message).opt_field("answer")? ?? return false
+        answer.str_or(key, "")? == "ok"
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// Where a broken transfer got to, according to the other side.
+priv struct Resume { offset: u64, sha256: str }
+
+priv fn read_resume(message: str) -> Option<Resume> {
+    try {
+        let want = std.json.Cursor.new(message).field("answer")?.opt_field("resume")? ?? return .None
+        .Some(Resume { offset: want.u64_or("offset", 0)?, sha256: want.str_or("sha256", "")? })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn ship(
+    mut m: transfusion.mailbox.Mailbox, mut bond: transfusion.mailbox.Bond, route: transfusion.Route, cargo: Cargo,
+    move source: transfusion.source.Source, total: u64,
+) needs { transfusion.Online, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    defer transfusion.source.Source.close(move source)
+    let door = transfusion.transit.Door.open(route.direct)
+    let agreed = try negotiate(mut m, mut bond, route, cargo, door.hints)
+    if agreed is .Err(s) {
+        transfusion.transit.Door.close(move door)
+        fail transfusion.stop(s.cause, s.message.clone())
+    }
+    let .Ok((theirs, resume)) = agreed else {
+        transfusion.transit.Door.close(move door)
+        return
+    }
+    let hints = if route.direct { theirs } else { transfusion.transit.Hints { direct: [], relays: theirs.relays } }
+    let path = transfusion.transit.connect(move door, bond.transit_key(), true, hints, transfusion.transit.relays(route.relay, hints))?
+    defer transfusion.transit.Path.close(move path)
+    path.announce()
+    let sent = try pump(mut path.pipe, mut source, total, resume)
+    if sent is .Err(s) {
+        // If they stopped on purpose, their reason is worth more than "connection lost".
+        let _ = m.hear(mut bond, std.sys.Clock.now() + 2_000_000_000)?
+        let again = if bond.resumes && s.cause is .Network { "\nSend it again, and they can receive in the same folder to continue from where it stopped." } else { "" }
+        fail transfusion.stop(s.cause, "${s.message}$again")
+    }
+}
+
+/// Trades addresses and waits for a yes.
+priv fn negotiate(
+    mut m: transfusion.mailbox.Mailbox, mut bond: transfusion.mailbox.Bond, route: transfusion.Route, cargo: Cargo,
+    direct: Vec<transfusion.transit.Hint>,
+) -> (transfusion.transit.Hints, Option<Resume>) needs { transfusion.Online, transfusion.Console } fails { transfusion.Stop } {
+    m.say(mut bond, transfusion.transit.offer(transfusion.transit.Hints { direct: direct.clone(), relays: [route.relay.clone()] }))?
+    m.say(mut bond, cargo.offer())?
+    let theirs: Option<transfusion.transit.Hints> = .None
+    let accepted: Option<str> = .None
+    while theirs is .None || accepted is .None {
+        let text = m.hear(mut bond, transfusion.ui.patience()?)? ?? continue
+        try {
+            if std.json.Cursor.new(text).opt_field("transit")? is .Some(t) { theirs = .Some(transfusion.transit.read_hints(t)?) }
+        } catch { std.json.Bad { .. } => fail transfusion.mailbox.unreadable() }
+        if acknowledged(text, "file_ack") { accepted = .Some(text) }
+    }
+    let resume: Option<Resume> = if bond.resumes { read_resume(accepted ?? "") } else { .None }
+    (theirs ?? transfusion.transit.Hints { direct: [], relays: [] }, resume)
+}
+
+/// Sends everything, then waits for the other side to confirm it has exactly that.
+priv fn pump(mut pipe: transfusion.pipe.Pipe, mut source: transfusion.source.Source, total: u64, resume: Option<Resume>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(transfusion.pipe.CHUNK)
+    let from: u64 = 0
+    if resume is .Some(r) {
+        if r.offset > 0 && r.offset <= total {
+            transfusion.ui.say("They already have ${transfusion.text.size(r.offset)}. Checking that it matches…")
+            while from < r.offset {
+                chunk.clear()
+                let n = source.fill(mut chunk, std.num.min(r.offset - from, transfusion.pipe.CHUNK))?
+                if n == 0 { break }
+                hash.update(chunk)
+                from += n
+            }
+            let so_far: [u8; 32] = [0; 32]
+            hash.finish_into(mut so_far)
+            if from != r.offset || std.enc.hex_str(so_far) != r.sha256 {
+                transfusion.ui.say("It does not match, so this starts from the beginning.")
+                source.restart()
+                hash.reset()
+                from = 0
+            }
+        }
+        pipe.send("{\"resume_from\":$from}")?
+    }
+    let progress = transfusion.ui.Progress.start(total, from)
+    let done = try {
+        while true {
+            chunk.clear()
+            let n = source.fill(mut chunk, transfusion.pipe.CHUNK)?
+            if n == 0 { break }
+            hash.update(chunk)
+            pipe.send(chunk)?
+            progress.add(n)
+        }
+        true
+    } catch { s => { progress.stop(); fail s } }
+    progress.stop()
+    if done { transfusion.ui.tell("Sent ${progress.summary()}. Waiting for them to check it…", "checking", "") }
+    let reply = std.bytes.Bytes.new()
+    pipe.receive(mut reply, FINISH_NS)?
+    confirm(reply, std.enc.hex_str(hash.finish()))?
+    transfusion.ui.say("Done. They have it, and the checksums match.")
+}
+
+priv fn confirm(reply: std.bytes.Bytes, sha256: str) fails { transfusion.Stop } {
+    let (ack, theirs) = try {
+        let c = std.json.Cursor.new(reply)
+        (c.str_or("ack", "")?, c.str_or("sha256", sha256)?)
+    } catch { std.json.Bad { .. } => fail transfusion.mailbox.unreadable() }
+    if ack != "ok" { fail transfusion.stop(.Peer, "The other side could not keep what it received.") }
+    if theirs != sha256 { fail transfusion.stop(.Peer, "What the other side received is not what was sent. Please try again.") }
+}

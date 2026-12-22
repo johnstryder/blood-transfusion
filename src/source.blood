@@ -1,0 +1,383 @@
+/// What is being sent, as one stream of bytes whose length is known before the first is read.
+///
+/// A single file is its own bytes. Folders, and several things at once, become a zip archive built
+/// on the fly: nothing is written to disk here, and nothing is compressed, since most large files
+/// already are. The same files give the same stream every time, which lets a transfer resume.
+namespace transfusion.source
+
+priv const LOCAL_LEN: u64 = 30
+priv const CENTRAL_LEN: u64 = 46
+/// A Unix timestamp extra field, in the central directory only.
+priv const TIME_EXTRA: u64 = 9
+priv const FOUR_GB: u64 = 0xffff_ffff
+/// Bit 3: sizes and checksum follow the data. Bit 11: names are UTF-8.
+priv const FLAGS: u16 = 0x0808
+/// 1 January 1980. The real time is in the extra field, free of time zones.
+priv const DOS_DATE: u16 = 0x0021
+
+/// One file or folder in the stream.
+pub struct Entry {
+    /// Where it is here.
+    pub path: str,
+    /// What it is called in the archive; folders end in `/`.
+    pub name: str,
+    pub len: u64,
+    pub mode: u32,
+    pub modified: i64,
+}
+
+priv fn Entry.is_folder(e: Entry) -> bool { e.name.ends_with("/") }
+
+/// Everything found for one transfer.
+pub struct Found {
+    pub entries: Vec<Entry>,
+    pub files: u64,
+    pub bytes: u64,
+    /// Things that cannot be sent: broken links, links to folders, sockets, unprintable names.
+    pub skipped: Vec<str>,
+}
+
+/// Looks at one file. Links are followed.
+pub fn find_file(path: str) -> Found needs { std.sys.Fs } fails { transfusion.Stop } {
+    let st = look(path)?
+    check_readable(path)?
+    Found { entries: [entry(path, "", st)], files: 1, bytes: st.len, skipped: [] }
+}
+
+/// Collects `roots`, pairs of a path here and its name in the archive. An empty name puts a folder's
+/// contents at the top.
+pub fn find_all(roots: Vec<(str, str)>) -> Found needs { std.sys.Fs } fails { transfusion.Stop } {
+    let found = Found { entries: [], files: 0, bytes: 0, skipped: [] }
+    for r in roots { found.visit(r.0, r.1)? }
+    found
+}
+
+/// Whether `path` is a folder, following links.
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } fails { transfusion.Stop } { look(path)?.kind is .Dir }
+
+priv fn look(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { transfusion.Stop } {
+    let st = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        e => fail transfusion.file_stop("Cannot read ${transfusion.text.shown(path)}", e),
+    }
+    if !(st.kind is .File | .Dir) {
+        fail transfusion.stop(.File, "${transfusion.text.shown(path)} is not a file or a folder.")
+    }
+    st
+}
+
+/// Opens and closes `path`, so that a file that cannot be read is a complaint now and not halfway.
+priv fn check_readable(path: str) needs { std.sys.Fs } fails { transfusion.Stop } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    match move opened {
+        .Ok(fd) => std.sys.close_quiet(move fd),
+        .Err(e) => fail transfusion.file_stop("Cannot read ${transfusion.text.shown(path)}", e),
+    }
+}
+
+priv fn entry(path: str, name: str, st: std.sys.Stat) -> Entry {
+    let mode = st.mode.to_u32() & 0o777
+    Entry {
+        path: path.clone(), name: name.clone(), len: if st.kind is .Dir { 0 } else { st.len },
+        mode: if mode == 0 { 0o644 } else { mode }, modified: st.modified.ns / 1_000_000_000,
+    }
+}
+
+priv fn Found.visit(mut f: Found, path: str, name: str) needs { std.sys.Fs } fails { transfusion.Stop } {
+    let st = look(path)?
+    if st.kind is .File {
+        check_readable(path)?
+        f.entries.push(entry(path, name, st))
+        f.files += 1
+        f.bytes += st.len
+        return
+    }
+    if !name.is_empty() { f.entries.push(entry(path, "$name/", st)) }
+    let listing = try { std.sys.Fs.list_lossless(path)? } catch {
+        e => fail transfusion.file_stop("Cannot read ${transfusion.text.shown(path)}", e),
+    }
+    for _bad in listing.invalid { f.skipped.push("a file in ${transfusion.text.shown(path)} whose name is not UTF-8") }
+    let names: Vec<(str, std.sys.FileKind)> = [(e.name.clone(), e.kind) for e in listing.entries if e.name != "." && e.name != ".."]
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    for n in names {
+        let at = std.path.join(path, n.0)
+        let sendable = match n.1 {
+            .File | .Dir => true,
+            // A link to a file is sent as that file. One to a folder could lead in circles.
+            .Symlink => (try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(at))?.kind is .File } catch { _ => false }),
+            .Other => false,
+        }
+        if sendable { f.visit(at, if name.is_empty() { n.0.clone() } else { "$name/${n.0}" })? }
+        else { f.skipped.push(transfusion.text.shown(at)) }
+    }
+}
+
+/// The exact length of the archive [[Source]] will produce for `entries`.
+pub fn archive_len(entries: Vec<Entry>) -> u64 {
+    let local: u64 = 0
+    let central: u64 = 0
+    for e in entries {
+        let big = e.len >= FOUR_GB
+        let far = local >= FOUR_GB
+        central += CENTRAL_LEN + e.name.len() + TIME_EXTRA + zip64_len(big, far)
+        local += LOCAL_LEN + e.name.len() + e.len
+        if big { local += 20 }
+        if !e.is_folder() { local += if big { 24u64 } else { 16u64 } }
+    }
+    local + central + trailer_len(entries.len(), local, central)
+}
+
+priv fn zip64_len(big: bool, far: bool) -> u64 {
+    if !big && !far { return 0 }
+    4 + (if big { 16u64 } else { 0u64 }) + (if far { 8u64 } else { 0u64 })
+}
+
+priv fn needs_zip64(count: u64, central_at: u64, central: u64) -> bool {
+    count >= 0xffff || central_at >= FOUR_GB || central >= FOUR_GB
+}
+
+priv fn trailer_len(count: u64, central_at: u64, central: u64) -> u64 {
+    if needs_zip64(count, central_at, central) { 98 } else { 22 }
+}
+
+@derive(Copy)
+priv struct Sent { crc: u32, at: u64 }
+
+/// The stream itself. Read it with [[Source.fill]] until it adds nothing.
+pub linear struct Source {
+    priv entries: Vec<Entry>,
+    /// A single file, sent as it is.
+    priv bare: bool,
+    priv file: Option<std.os.Fd>,
+    /// Bytes of the open file already read, and their checksum.
+    priv file_at: u64,
+    priv crc: u32,
+    /// The entry being sent; past the end once the central directory has begun.
+    priv next: u64,
+    priv sent: Vec<Sent>,
+    /// Central directory entries written.
+    priv listed: u64,
+    priv central_at: u64,
+    priv finished: bool,
+    /// Headers made but not handed out yet.
+    priv made: std.bytes.Bytes,
+    priv made_at: u64,
+    /// Bytes handed out.
+    priv offset: u64,
+}
+
+pub fn Source.new(entries: Vec<Entry>, bare: bool) -> Source {
+    Source {
+        entries: entries.clone(), bare, file: .None, file_at: 0, crc: 0, next: 0, sent: [], listed: 0, central_at: 0,
+        finished: false, made: std.bytes.Bytes.new(), made_at: 0, offset: 0,
+    }
+}
+
+pub fn Source.close(move s: Source) needs { std.sys.Fs } {
+    let Source { file, .. } = move s
+    if move file is .Some(fd) { std.sys.close_quiet(move fd) }
+}
+
+/// Goes back to the first byte.
+pub fn Source.restart(mut s: Source) needs { std.sys.Fs } {
+    if move s.file.take() is .Some(fd) { std.sys.close_quiet(move fd) }
+    s.next = 0
+    s.sent.clear()
+    s.listed = 0
+    s.finished = false
+    s.made.clear()
+    s.made_at = 0
+    s.offset = 0
+}
+
+/// Appends up to `room` bytes to `out`, fewer only at the end, and says how many.
+pub fn Source.fill(mut s: Source, mut out: std.bytes.Bytes, room: u64) -> u64 needs { std.sys.Fs } fails { transfusion.Stop } {
+    let added: u64 = 0
+    while added < room {
+        let left = room - added
+        let waiting = s.made.len() - s.made_at
+        let n: u64 = if waiting > 0 {
+            let take = std.num.min(waiting, left)
+            out.push_bytes(s.made.view_range(s.made_at, s.made_at + take))
+            s.made_at += take
+            take
+        } else if s.file is .Some(_) {
+            s.read(mut out, left)?
+        } else {
+            s.made.clear()
+            s.made_at = 0
+            if !s.advance()? { return added }
+            0
+        }
+        added += n
+        s.offset += n
+    }
+    added
+}
+
+/// Reads on in the open file, closing it at its end.
+priv fn Source.read(mut s: Source, mut out: std.bytes.Bytes, room: u64) -> u64 needs { std.sys.Fs } fails { transfusion.Stop } {
+    let want = s.entries[s.next].len - s.file_at
+    if want == 0 {
+        if move s.file.take() is .Some(fd) { std.sys.close_quiet(move fd) }
+        if !s.bare {
+            s.made = descriptor(s.crc, s.entries[s.next].len)
+            s.made_at = 0
+        }
+        s.sent[s.next].crc = s.crc
+        s.next += 1
+        return 0
+    }
+    let start = out.len()
+    let got: u64 = if s.file is .Some(fd) {
+        try { std.sys.Fs.read_at(fd, s.file_at, std.num.min(want, room), mut out)? } catch {
+            e => fail transfusion.file_stop("Cannot read ${transfusion.text.shown(s.entries[s.next].path)}", e),
+        }
+    } else { 0 }
+    if got == 0 {
+        fail transfusion.stop(.File, "${transfusion.text.shown(s.entries[s.next].path)} got shorter while it was being sent.")
+    }
+    if !s.bare { s.crc = std.hash.crc32_from(s.crc, out.view_range(start, start + got)) }
+    s.file_at += got
+    got
+}
+
+/// Prepares the next piece. False when everything has been handed out.
+priv fn Source.advance(mut s: Source) -> bool needs { std.sys.Fs } fails { transfusion.Stop } {
+    if s.next < s.entries.len() {
+        s.sent.push(Sent { crc: 0, at: s.offset })
+        if !s.bare { s.made = local_header(s.entries[s.next]) }
+        if s.entries[s.next].is_folder() {
+            s.next += 1
+            return true
+        }
+        let opened = try std.sys.Fs.open(s.entries[s.next].path, .Read)
+        match move opened {
+            .Ok(fd) => {
+                let none = std.mem.replace(mut s.file, .Some(fd))
+                if move none is .Some(old) { std.sys.close_quiet(move old) }
+            },
+            .Err(e) => fail transfusion.file_stop("Cannot read ${transfusion.text.shown(s.entries[s.next].path)}", e),
+        }
+        s.file_at = 0
+        s.crc = 0
+        return true
+    }
+    if s.bare || s.finished { return false }
+    if s.listed == 0 { s.central_at = s.offset }
+    if s.listed < s.entries.len() {
+        s.made = central_header(s.entries[s.listed], s.sent[s.listed])
+        s.listed += 1
+    } else {
+        s.made = trailer(s.entries.len(), s.central_at, s.offset - s.central_at)
+        s.finished = true
+    }
+    true
+}
+
+priv fn local_header(e: Entry) -> std.bytes.Bytes {
+    let big = e.len >= FOUR_GB
+    let b = std.bytes.Bytes.with_capacity(LOCAL_LEN + e.name.len() + 20)
+    b.push_u32_le(0x04034b50)
+    b.push_u16_le(if big { 45 } else { 20 })
+    b.push_u16_le(if e.is_folder() { FLAGS & 0x0800 } else { FLAGS })
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(DOS_DATE)
+    b.push_u32_le(0)
+    b.push_u32_le(if big { 0xffff_ffff } else { 0 })
+    b.push_u32_le(if big { 0xffff_ffff } else { 0 })
+    b.push_u16_le(e.name.len().to_u16())
+    b.push_u16_le(if big { 20 } else { 0 })
+    b.push_str(e.name)
+    if big {
+        b.push_u16_le(1)
+        b.push_u16_le(16)
+        b.push_u64_le(0)
+        b.push_u64_le(0)
+    }
+    b
+}
+
+priv fn descriptor(crc: u32, len: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(24)
+    b.push_u32_le(0x08074b50)
+    b.push_u32_le(crc)
+    if len >= FOUR_GB {
+        b.push_u64_le(len)
+        b.push_u64_le(len)
+    } else {
+        b.push_u32_le(len.to_u32())
+        b.push_u32_le(len.to_u32())
+    }
+    b
+}
+
+priv fn central_header(e: Entry, sent: Sent) -> std.bytes.Bytes {
+    let big = e.len >= FOUR_GB
+    let far = sent.at >= FOUR_GB
+    let len32: u32 = if big { 0xffff_ffff } else { e.len.to_u32() }
+    let b = std.bytes.Bytes.with_capacity(CENTRAL_LEN + e.name.len() + 40)
+    b.push_u32_le(0x02014b50)
+    // Made on Unix, so readers take the permission bits below seriously.
+    b.push_u16_le(0x032d)
+    b.push_u16_le(if big || far { 45 } else { 20 })
+    b.push_u16_le(if e.is_folder() { FLAGS & 0x0800 } else { FLAGS })
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(DOS_DATE)
+    b.push_u32_le(sent.crc)
+    b.push_u32_le(len32)
+    b.push_u32_le(len32)
+    b.push_u16_le(e.name.len().to_u16())
+    b.push_u16_le((TIME_EXTRA + zip64_len(big, far)).to_u16())
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    let kind: u32 = if e.is_folder() { 0o040000 } else { 0o100000 }
+    b.push_u32_le(((kind | e.mode) << 16) | (if e.is_folder() { 0x10u32 } else { 0u32 }))
+    b.push_u32_le(if far { 0xffff_ffff } else { sent.at.to_u32() })
+    b.push_str(e.name)
+    b.push_u16_le(0x5455)
+    b.push_u16_le(5)
+    b.push_byte(1)
+    b.push_u32_le(std.num.clamp(e.modified, 0, 0x7fff_ffff).to_u32())
+    if big || far {
+        b.push_u16_le(1)
+        b.push_u16_le((zip64_len(big, far) - 4).to_u16())
+        if big {
+            b.push_u64_le(e.len)
+            b.push_u64_le(e.len)
+        }
+        if far { b.push_u64_le(sent.at) }
+    }
+    b
+}
+
+priv fn trailer(count: u64, central_at: u64, central: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(98)
+    if needs_zip64(count, central_at, central) {
+        b.push_u32_le(0x06064b50)
+        b.push_u64_le(44)
+        b.push_u16_le(0x032d)
+        b.push_u16_le(45)
+        b.push_u32_le(0)
+        b.push_u32_le(0)
+        b.push_u64_le(count)
+        b.push_u64_le(count)
+        b.push_u64_le(central)
+        b.push_u64_le(central_at)
+        b.push_u32_le(0x07064b50)
+        b.push_u32_le(0)
+        b.push_u64_le(central_at + central)
+        b.push_u32_le(1)
+    }
+    b.push_u32_le(0x06054b50)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(std.num.min(count, 0xffff).to_u16())
+    b.push_u16_le(std.num.min(count, 0xffff).to_u16())
+    b.push_u32_le(std.num.min(central, FOUR_GB).to_u32())
+    b.push_u32_le(std.num.min(central_at, FOUR_GB).to_u32())
+    b.push_u16_le(0)
+    b
+}

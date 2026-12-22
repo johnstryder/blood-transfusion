@@ -1,0 +1,558 @@
+namespace e2e
+
+/// A test. `heavy` ones move hundreds of megabytes and run two at a time.
+pub struct Case {
+    pub name: str,
+    pub heavy: bool = false,
+    /// Needs the reference client.
+    pub reference: bool = false,
+}
+
+pub fn all() -> Vec<Case> {
+    [
+        Case { name: "text" },
+        Case { name: "text from the reference client", reference: true },
+        Case { name: "text to the reference client", reference: true },
+        Case { name: "text as raw bytes through a pipe" },
+        Case { name: "files, empty, tiny and large" },
+        Case { name: "files from the reference client", reference: true },
+        Case { name: "files to the reference client", reference: true },
+        Case { name: "a folder" },
+        Case { name: "a folder from the reference client", reference: true },
+        Case { name: "a folder to the reference client", reference: true },
+        Case { name: "several things at once" },
+        Case { name: "several things to the reference client", reference: true },
+        Case { name: "a file through the relay" },
+        Case { name: "a folder through the relay" },
+        Case { name: "through the relay from the reference client", reference: true },
+        Case { name: "through the relay to the reference client", reference: true },
+        Case { name: "a random code, typed in capitals with spaces" },
+        Case { name: "a wrong code" },
+        Case { name: "a wrong code in the reference client", reference: true },
+        Case { name: "nobody there to say yes" },
+        Case { name: "existing files stay" },
+        Case { name: "saving under another name" },
+        Case { name: "saving over a file is refused" },
+        Case { name: "unsendable files are skipped and listed" },
+        Case { name: "waiting for a sender" },
+        Case { name: "no server" },
+        Case { name: "the server restarts" },
+        Case { name: "talking to a program" },
+        Case { name: "a program says no" },
+        Case { name: "a program goes away" },
+        Case { name: "archive: climbing out" },
+        Case { name: "archive: absolute path" },
+        Case { name: "archive: climbing out halfway" },
+        Case { name: "archive: more than announced" },
+        Case { name: "archive: lies about a length" },
+        Case { name: "archive: the same name twice" },
+        Case { name: "archive: noise" },
+        Case { name: "archive: wrong checksum" },
+        Case { name: "archive: a link becomes a plain file" },
+        Case { name: "a file name that climbs out" },
+        Case { name: "a file name with control characters" },
+        Case { name: "more bytes than announced" },
+        Case { name: "typing on a terminal", heavy: true },
+        Case { name: "declining on a terminal" },
+        Case { name: "resume after the receiver is killed", heavy: true },
+        Case { name: "resume after the sender is killed", heavy: true },
+        Case { name: "resume with a damaged part starts over", heavy: true },
+        Case { name: "resume a folder", heavy: true },
+        Case { name: "the file shrinks while it is sent", heavy: true },
+        Case { name: "past four gigabytes", heavy: true },
+    ]
+}
+
+/// Runs the test called `name`.
+pub fn perform(name: str, mut w: World) needs { Everything } fails { Wrong } {
+    match name {
+        "text" => text(mut w)?,
+        "text from the reference client" => text_in(mut w)?,
+        "text to the reference client" => text_out(mut w)?,
+        "text as raw bytes through a pipe" => text_exact(mut w)?,
+        "files, empty, tiny and large" => files(mut w)?,
+        "files from the reference client" => files_in(mut w)?,
+        "files to the reference client" => files_out(mut w)?,
+        "a folder" => folder(mut w)?,
+        "a folder from the reference client" => folder_in(mut w)?,
+        "a folder to the reference client" => folder_out(mut w)?,
+        "several things at once" => several(mut w)?,
+        "several things to the reference client" => several_out(mut w)?,
+        "a file through the relay" => relayed(mut w)?,
+        "a folder through the relay" => relayed_folder(mut w)?,
+        "through the relay from the reference client" => relayed_in(mut w)?,
+        "through the relay to the reference client" => relayed_out(mut w)?,
+        "a random code, typed in capitals with spaces" => random_code(mut w)?,
+        "a wrong code" => wrong_code(mut w)?,
+        "a wrong code in the reference client" => wrong_code_reference(mut w)?,
+        "nobody there to say yes" => nobody_asked(mut w)?,
+        "existing files stay" => no_overwrite(mut w)?,
+        "saving under another name" => other_name(mut w)?,
+        "saving over a file is refused" => name_taken(mut w)?,
+        "unsendable files are skipped and listed" => skipped(mut w)?,
+        "waiting for a sender" => alone(mut w)?,
+        "no server" => no_server(mut w)?,
+        "the server restarts" => server_restarts(mut w)?,
+        "talking to a program" => program(mut w)?,
+        "a program goes away" => program_leaves(mut w)?,
+        "a program says no" => program_declines(mut w)?,
+        "archive: climbing out" => climbs(mut w)?,
+        "archive: absolute path" => absolute(mut w)?,
+        "archive: climbing out halfway" => climbs_later(mut w)?,
+        "archive: more than announced" => too_big(mut w)?,
+        "archive: lies about a length" => liar(mut w)?,
+        "archive: the same name twice" => twice(mut w)?,
+        "archive: noise" => garbage(mut w)?,
+        "archive: wrong checksum" => checksum(mut w)?,
+        "archive: a link becomes a plain file" => link(mut w)?,
+        "a file name that climbs out" => name_climbs(mut w)?,
+        "a file name with control characters" => name_controls(mut w)?,
+        "more bytes than announced" => overflow(mut w)?,
+        "typing on a terminal" => terminal(mut w)?,
+        "declining on a terminal" => terminal_declines(mut w)?,
+        "resume after the receiver is killed" => resume_receiver(mut w)?,
+        "resume after the sender is killed" => resume_sender(mut w)?,
+        "resume with a damaged part starts over" => resume_damaged(mut w)?,
+        "resume a folder" => resume_folder(mut w)?,
+        "the file shrinks while it is sent" => shrinks(mut w)?,
+        "past four gigabytes" => huge(mut w)?,
+        _ => fail Wrong { why: "there is no such test" },
+    }
+}
+
+priv fn fine(ends: (Ran, Ran)) fails { Wrong } { expect(ends.0.code == 0 && ends.1.code == 0, "both ends to succeed")? }
+
+/// Runs both ends, either of which may be the reference client.
+priv fn World.mixed(mut w: World, from_reference: bool, to_reference: bool, send: Vec<str>, receive: Vec<str>)
+    needs { Everything } fails { Wrong } {
+    let s = w.sender(from_reference, send)?
+    let args: Vec<str> = if to_reference { receive.clone() } else { ["-y"] }
+    if !to_reference { for a in receive { args.push(a.clone()) } }
+    let r = w.receiver(to_reference, args, CODE)?
+    let r_end = w.end(r)?
+    fine((w.end(s)?, r_end))?
+}
+
+/// The one file named `name` arrived as it was.
+priv fn World.same(w: World, name: str) needs { Everything } fails { Wrong } {
+    let there = w.tree("to")?
+    let sent = w.tree("from")?
+    expect(there.len() == 1, "exactly one file, not ${there.len()}")?
+    for f in sent { if f == there[0] { return } }
+    fail Wrong { why: "$name is not what was sent: ${there[0]}" }
+}
+
+// Text
+
+priv fn exchange_text(mut w: World, from_reference: bool, to_reference: bool, words: str) needs { Everything } fails { Wrong } {
+    let s = w.sender(from_reference, ["--text", words.clone()])?
+    let r = w.end(w.receiver(to_reference, if to_reference { [] } else { ["-y"] }, CODE)?)?
+    let s_end = w.end(s)?
+    expect(s_end.code == 0 && r.code == 0, "both ends to succeed")?
+    expect(r.out.trim() == words, "the text to arrive unchanged")?
+}
+
+priv fn text(mut w: World) needs { Everything } fails { Wrong } { exchange_text(mut w, false, false, "héllo \"world\"\\ line\ntwo")? }
+priv fn text_in(mut w: World) needs { Everything } fails { Wrong } { exchange_text(mut w, true, false, "héllo \"world\"\\ line\ntwo")? }
+priv fn text_out(mut w: World) needs { Everything } fails { Wrong } { exchange_text(mut w, false, true, "héllo \"world\" $$x")? }
+
+priv fn text_exact(mut w: World) needs { Everything } fails { Wrong } {
+    let ends = w.both(["--text", "  \u{1b}[31mred\n\n"], ["-y"])?
+    fine(ends)?
+    expect(ends.1.out == "  \u{1b}[31mred\n\n", "every byte, since this is not a terminal")?
+}
+
+// Files
+
+priv fn exchange_files(mut w: World, from_reference: bool, to_reference: bool) needs { Everything } fails { Wrong } {
+    w.folder("from")?
+    for f in [("empty.bin", 0u64), ("naïve file", 1u64), ("data.bin", 5_000_123u64)] {
+        w.noise("from/${f.0}", f.1)?
+        w.mixed(from_reference, to_reference, ["from/${f.0}"], [])?
+        w.same(f.0)?
+        w.clear()?
+    }
+}
+
+/// Empties the receiving folder and forgets the used code.
+priv fn World.clear(mut w: World) needs { Everything } fails { Wrong } {
+    let _ = try std.sys.Fs.remove_tree("${w.dir}/to")
+    w.folder("to")?
+    w.stop_servers()
+    let _ = try std.sys.Fs.remove("${w.dir}/journal")
+    w.start_servers()?
+}
+
+priv fn files(mut w: World) needs { Everything } fails { Wrong } { exchange_files(mut w, false, false)? }
+priv fn files_in(mut w: World) needs { Everything } fails { Wrong } { exchange_files(mut w, true, false)? }
+priv fn files_out(mut w: World) needs { Everything } fails { Wrong } { exchange_files(mut w, false, true)? }
+
+priv fn World.furnish(w: World) needs { Everything } fails { Wrong } {
+    w.folder("folder/sub/deep")?
+    w.folder("folder/empty")?
+    w.write("folder/a.txt", std.text.repeat("hello\n", 100_000))?
+    w.write("folder/sub/deep/zero", "")?
+    w.noise("folder/sub/日本.bin", 300_000)?
+    w.noise("folder/big", 3_000_000)?
+    w.write("folder/run.sh", "#!/bin/sh\n")?
+    try {
+        let fd = std.sys.Fs.open("${w.dir}/folder/run.sh", .Read)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o755)?
+    } catch { e => fail broken(e, "making run.sh executable") }
+}
+
+priv fn exchange_folder(mut w: World, from_reference: bool, to_reference: bool, send: Vec<str>, receive: Vec<str>)
+    needs { Everything } fails { Wrong } {
+    w.furnish()?
+    let args = send.clone()
+    args.push("folder")
+    w.mixed(from_reference, to_reference, args, receive)?
+    expect(w.names("to")? == ["folder"], "one folder and nothing else")?
+    expect(w.tree("to/folder")? == w.tree("folder")?, "the same files, checksums and permissions")?
+}
+
+priv fn folder(mut w: World) needs { Everything } fails { Wrong } { exchange_folder(mut w, false, false, [], [])? }
+priv fn folder_in(mut w: World) needs { Everything } fails { Wrong } { exchange_folder(mut w, true, false, [], [])? }
+priv fn folder_out(mut w: World) needs { Everything } fails { Wrong } { exchange_folder(mut w, false, true, [], [])? }
+priv fn relayed_folder(mut w: World) needs { Everything } fails { Wrong } { exchange_folder(mut w, false, false, [], ["--relay-only"])? }
+
+priv fn exchange_several(mut w: World, to_reference: bool) needs { Everything } fails { Wrong } {
+    w.folder("from/dir/sub")?
+    w.write("from/a.txt", "a")?
+    w.noise("from/dir/sub/x", 70_000)?
+    w.mixed(false, to_reference, ["from/a.txt", "from/dir"], [])?
+    expect(w.names("to")? == ["2-items"], "one folder called 2-items")?
+    expect(w.tree("to/2-items")? == w.tree("from")?, "the same files")?
+}
+
+priv fn several(mut w: World) needs { Everything } fails { Wrong } { exchange_several(mut w, false)? }
+priv fn several_out(mut w: World) needs { Everything } fails { Wrong } { exchange_several(mut w, true)? }
+
+priv fn one_file(mut w: World, from_reference: bool, to_reference: bool, send: Vec<str>, receive: Vec<str>)
+    needs { Everything } fails { Wrong } {
+    w.folder("from")?
+    w.noise("from/data", 5_000_000)?
+    let args = send.clone()
+    args.push("from/data")
+    w.mixed(from_reference, to_reference, args, receive)?
+    w.same("data")?
+}
+
+priv fn relayed(mut w: World) needs { Everything } fails { Wrong } { one_file(mut w, false, false, ["--relay-only"], [])? }
+priv fn relayed_in(mut w: World) needs { Everything } fails { Wrong } { one_file(mut w, true, false, ["--no-listen"], ["--relay-only"])? }
+priv fn relayed_out(mut w: World) needs { Everything } fails { Wrong } { one_file(mut w, false, true, ["--relay-only"], ["--no-listen"])? }
+
+// Codes and answers
+
+priv fn random_code(mut w: World) needs { Everything } fails { Wrong } {
+    w.folder("from")?
+    w.noise("from/f", 10)?
+    let s = w.start(w.transfuse, ["send", "from/f"], "")?
+    let after = w.hear(s, false, "Waiting", 20).split("transfuse receive ")
+    let code = if after.len() > 1 { after[1].split("\n")[0].ascii_upper_str().replace("-", " ") } else { "" }
+    let r = w.end(w.receiver(false, ["-y"], code)?)?
+    expect(w.end(s)?.code == 0 && r.code == 0, "\"$code\" to work")?
+    w.same("f")?
+}
+
+priv fn wrong(mut w: World, reference: bool) needs { Everything } fails { Wrong } {
+    w.noise("f", 1000)?
+    let s = w.sender(false, ["f"])?
+    let r = w.end(w.receiver(reference, if reference { [] } else { ["-y"] }, "7-crossover-classroom")?)?
+    let s_end = w.end(s)?
+    expect(s_end.code == 4 && (r.code == 4 || (reference && r.code != 0)), "both ends to notice")?
+    expect(w.names("to")?.len() == 0, "nothing to be saved")?
+}
+
+priv fn wrong_code(mut w: World) needs { Everything } fails { Wrong } { wrong(mut w, false)? }
+priv fn wrong_code_reference(mut w: World) needs { Everything } fails { Wrong } { wrong(mut w, true)? }
+
+priv fn nobody_asked(mut w: World) needs { Everything } fails { Wrong } {
+    w.noise("f", 1000)?
+    let ends = w.both(["f"], [])?
+    expect(ends.0.code == 5 && ends.1.code == 5 && w.names("to")?.len() == 0, "a refusal on both ends")?
+}
+
+priv fn no_overwrite(mut w: World) needs { Everything } fails { Wrong } {
+    w.noise("photo.jpg", 1000)?
+    w.write("to/photo.jpg", "mine")?
+    fine(w.both(["photo.jpg"], ["-y"])?)?
+    expect(w.names("to")? == ["photo-2.jpg", "photo.jpg"] && w.text("to/photo.jpg") == "mine", "a numbered copy beside the old file")?
+}
+
+priv fn other_name(mut w: World) needs { Everything } fails { Wrong } {
+    w.noise("f", 1000)?
+    fine(w.both(["f"], ["-y", "-o", "new.bin"])?)?
+    expect(w.names("to")? == ["new.bin"], "new.bin")?
+}
+
+priv fn name_taken(mut w: World) needs { Everything } fails { Wrong } {
+    w.noise("f", 1000)?
+    w.write("to/new.bin", "mine")?
+    let ends = w.both(["f"], ["-y", "-o", "new.bin"])?
+    expect(ends.1.code == 7 && ends.0.code == 6 && w.text("to/new.bin") == "mine", "a refusal, and the file untouched")?
+}
+
+priv fn skipped(mut w: World) needs { Everything } fails { Wrong } {
+    w.folder("f")?
+    w.noise("f/ok", 10)?
+    // A Mac's file system has no names that are not UTF-8.
+    let mac = std.os.target() is .MacOs
+    let odd_name = if mac { "" } else { "; : > \"$$(printf '\\377')\"" }
+    let made = w.end(w.start("sh", ["-c", "mkfifo pipe; ln -s nowhere broken; ln -s .. up; ln -s ok good$odd_name"], "/f")?)?
+    expect(made.code == 0, "the odd files to be made")?
+    let ends = w.both(["f"], ["-y"])?
+    fine(ends)?
+    expect(w.names("to/f")? == ["good", "ok"], "only the two real files")?
+    expect(ends.0.err.split("Skipping").len() == (if mac { 4 } else { 5 }), "everything else to be listed as skipped")?
+}
+
+priv fn alone(mut w: World) needs { Everything } fails { Wrong } {
+    let r = w.receiver(false, ["-y"], CODE)?
+    expect(w.hear(r, false, "Nobody is sending", 9).contains("Nobody is sending"), "a hint after a few seconds")?
+}
+
+priv fn no_server(mut w: World) needs { Everything } fails { Wrong } {
+    w.stop_servers()
+    let start = std.sys.Clock.now()
+    let r = w.end(w.receiver(false, ["-y"], CODE)?)?
+    expect(r.code == 3 && std.sys.Clock.now() - start < 40_000 * MS, "a network error before long")?
+}
+
+priv fn server_restarts(mut w: World) needs { Everything } fails { Wrong } {
+    w.folder("from")?
+    w.noise("from/f", 100_000)?
+    let s = w.sender(false, ["from/f"])?
+    std.sys.Clock.sleep(std.time.seconds(1))
+    w.stop_servers()
+    std.sys.Clock.sleep(std.time.seconds(2))
+    w.start_servers()?
+    let r = w.end(w.receiver(false, ["-y"], CODE)?)?
+    expect(w.end(s)?.code == 0 && r.code == 0, "both ends to carry on")?
+    w.same("f")?
+}
+
+// The interface the desktop app uses
+
+priv fn answered(mut w: World, answer: str) -> (Ran, Ran) needs { Everything } fails { Wrong } {
+    w.folder("from")?
+    w.noise("from/f", 100_000)?
+    let s = w.sender(false, ["--json", "from/f"])?
+    let r = w.receiver(false, ["--json"], CODE)?
+    w.type_in(r, "$answer\n")?
+    let r_end = w.end(r)?
+    let s_end = w.end(s)?
+    (s_end, r_end)
+}
+
+/// The names of the events in `out`, without `progress` and `waiting`.
+priv fn events(out: str) -> str fails { Wrong } {
+    let names: Vec<str> = []
+    for line in out.trim().split("\n") {
+        let name = try { std.json.Cursor.new(line).field("event")?.as_str()? } catch {
+            std.json.Bad { .. } => fail Wrong { why: "not an event: $line" },
+        }
+        if name != "progress" && name != "waiting" { names.push(name) }
+    }
+    std.text.join(names, " ")
+}
+
+priv fn program(mut w: World) needs { Everything } fails { Wrong } {
+    let ends = answered(mut w, "yes")?
+    fine(ends)?
+    w.same("f")?
+    let (s, r) = (events(ends.0.out)?, events(ends.1.out)?)
+    expect(s == "code connected checking note done", "the sender's events, not $s")?
+    expect(r == "offer ask connected checking saved done", "the receiver's events, not $r")?
+    expect(ends.0.err.is_empty() && ends.1.err.is_empty(), "nothing on standard error")?
+}
+
+priv fn program_declines(mut w: World) needs { Everything } fails { Wrong } {
+    let ends = answered(mut w, "no")?
+    expect(ends.0.code == 5 && ends.1.code == 5, "a refusal on both ends")?
+    expect(events(ends.1.out)? == "offer ask failed" && events(ends.0.out)? == "code failed", "failed events")?
+}
+
+/// `head` leaves after the first line, and `transfuse` must not wait for a receiver for ever.
+priv fn program_leaves(mut w: World) needs { Everything } fails { Wrong } {
+    w.noise("f", 10)?
+    let start = std.sys.Clock.now()
+    let i = w.start("sh", ["-c", "'${w.transfuse}' send --json f | head -n 1"], "")?
+    w.end(i)?
+    expect(std.sys.Clock.now() - start < 20_000 * MS, "it to stop soon")?
+}
+
+// Attacks
+
+/// The archive is refused and leaves nothing behind, inside the folder or beside it.
+priv fn refused(mut w: World, zip: std.bytes.Bytes) needs { Everything } fails { Wrong } {
+    let r = w.attack(folder_offer(zip.len()), zip)?
+    expect(r.code == 6, "a refusal")?
+    expect(w.names("to")?.len() == 0, "nothing in the folder")?
+    expect(w.names("")? == ["journal", "to"], "nothing beside the folder")?
+}
+
+priv fn climbs(mut w: World) needs { Everything } fails { Wrong } { refused(mut w, archive([Item { name: "../evil" }]))? }
+priv fn climbs_later(mut w: World) needs { Everything } fails { Wrong } { refused(mut w, archive([Item { name: "a/../../evil" }]))? }
+priv fn garbage(mut w: World) needs { Everything } fails { Wrong } {
+    let noise = std.bytes.Bytes.new()
+    noise.push_bytes(std.sys.Random.bytes(5000) ?? [])
+    refused(mut w, noise)?
+}
+priv fn absolute(mut w: World) needs { Everything } fails { Wrong } { refused(mut w, archive([Item { name: "${w.dir}/evil" }]))? }
+priv fn too_big(mut w: World) needs { Everything } fails { Wrong } { refused(mut w, archive([Item { name: "a", deflated: true }]))? }
+priv fn liar(mut w: World) needs { Everything } fails { Wrong } {
+    refused(mut w, archive([Item { name: "a", deflated: true, claimed_len: .Some(100) }]))?
+}
+priv fn twice(mut w: World) needs { Everything } fails { Wrong } { refused(mut w, archive([Item { name: "a" }, Item { name: "a" }]))? }
+priv fn checksum(mut w: World) needs { Everything } fails { Wrong } { refused(mut w, archive([Item { name: "a", crc: .Some(1) }]))? }
+
+priv fn link(mut w: World) needs { Everything } fails { Wrong } {
+    let zip = archive([Item { name: "l", data: "/etc/passwd", mode: 0o120777 }, Item { name: "s", mode: 0o104777 }])
+    let r = w.attack(folder_offer(zip.len()), zip)?
+    expect(r.code == 0 && w.text("to/d/l") == "/etc/passwd", "a plain file holding the link's text")?
+    let st = try { std.sys.Fs.stat("${w.dir}/to/d/s")? } catch { e => fail broken(e, "looking at s") }
+    expect(st.mode.to_u32() & 0o7777 == 0o755, "no set-user-id bit and no write access for others")?
+}
+
+priv fn name_climbs(mut w: World) needs { Everything } fails { Wrong } {
+    let r = w.attack(file_offer("../../evil", 2), "hi")?
+    expect(r.code == 0 && w.names("to")? == ["evil"], "the file inside the folder")?
+}
+
+priv fn name_controls(mut w: World) needs { Everything } fails { Wrong } {
+    let r = w.attack(file_offer("../../x\u{1b}[2Jevil", 2), "hi")?
+    expect(r.code == 0 && w.names("to")? == ["received-file"], "a harmless name")?
+    expect(!r.err.contains("\u{1b}"), "no control characters on the screen")?
+}
+
+priv fn overflow(mut w: World) needs { Everything } fails { Wrong } {
+    let r = w.attack(file_offer("f", 2), "hi there")?
+    expect(r.code == 6 && w.names("to")?.len() == 0, "a refusal")?
+}
+
+// Terminals
+
+/// Runs `transfuse receive` on a terminal, which `script` provides, typing each answer once its
+/// question shows up.
+priv fn World.on_terminal(mut w: World, args: str, answers: Vec<(str, str)>) -> Ran needs { Everything } fails { Wrong } {
+    let command = "'${w.transfuse}' receive $args"
+    let how: Vec<str> = if std.os.target() is .MacOs { ["-q", "/dev/null", "sh", "-c", command] } else { ["-qec", command, "/dev/null"] }
+    let i = w.start("script", how, "/to")?
+    let shown: str = ""
+    for a in answers {
+        shown.push(w.hear(i, true, a.0, 20))
+        w.type_in(i, a.1)?
+    }
+    let rest = w.end(i)?
+    shown.push(rest.out)
+    w.log.push("--- on that terminal\n${shown.replace("\r", "\n")}\n")
+    Ran { code: rest.code, out: shown, err: "" }
+}
+
+priv fn terminal(mut w: World) needs { Everything } fails { Wrong } {
+    w.folder("from")?
+    w.noise("from/clip.mov", 300_000_000)?
+    let s = w.sender(false, ["--verify", "from/clip.mov"])?
+    let r = w.on_terminal("--verify", [("Code:", "7 crossover clokwork\n"), ("Did you mean 7-crossover-clockwork", "\n"), ("Receive", "y\n")])?
+    let s_end = w.end(s)?
+    expect(s_end.code == 0 && r.code == 0, "both ends to succeed")?
+    expect(r.out.contains("% ") && r.out.contains("Fingerprint: "), "a progress bar and a fingerprint")?
+    let print: str = r.out.split("Fingerprint: ")[1][0..79].clone()
+    expect(s_end.err.contains(print), "the same fingerprint on both ends")?
+    w.same("clip.mov")?
+}
+
+priv fn terminal_declines(mut w: World) needs { Everything } fails { Wrong } {
+    w.noise("f", 400)?
+    let s = w.sender(false, ["f"])?
+    let r = w.on_terminal(CODE, [("Receive", "n\n")])?
+    expect(w.end(s)?.code == 5 && r.code == 5 && w.names("to")?.len() == 0, "a refusal on both ends")?
+}
+
+// Broken transfers
+
+priv fn World.wait_for_part(w: World, name: str, size: u64) needs { Everything } fails { Wrong } {
+    let deadline = std.sys.Clock.now() + 20_000 * MS
+    while (w.size("to/$name.transfusion-part") ?? 0) < size {
+        if std.sys.Clock.now() > deadline { fail Wrong { why: "$name never got under way" } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn resume(mut w: World, thing: str, part: str, kill_sender: bool, damage: bool) needs { Everything } fails { Wrong } {
+    let s = w.sender(false, [thing.clone()])?
+    let r = w.receiver(false, ["-y"], CODE)?
+    w.wait_for_part(part, 50_000_000)?
+    if kill_sender {
+        w.kill(s)
+        expect(w.end(r)?.code == 3, "the receiver to notice")?
+    } else {
+        w.kill(r)
+        expect(w.end(s)?.code == 3, "the sender to notice")?
+    }
+    if damage {
+        try {
+            let fd = std.sys.Fs.open("${w.dir}/to/$part.transfusion-part", .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_at(fd, 5000, "damage")?
+        } catch { e => fail broken(e, "damaging the part") }
+    }
+    w.stop_servers()
+    let _ = try std.sys.Fs.remove("${w.dir}/journal")
+    w.start_servers()?
+    let ends = w.both([thing.clone()], ["-y"])?
+    fine(ends)?
+    if damage { expect(ends.0.err.contains("does not match"), "the damage to be found")? }
+    else { expect(ends.1.err.contains("Continuing after"), "the transfer to continue")? }
+}
+
+priv fn resume_file(mut w: World, kill_sender: bool, damage: bool) needs { Everything } fails { Wrong } {
+    w.folder("from")?
+    w.noise("from/big.bin", 300_000_000)?
+    resume(mut w, "from/big.bin", "big.bin", kill_sender, damage)?
+    w.same("big.bin")?
+}
+
+priv fn resume_receiver(mut w: World) needs { Everything } fails { Wrong } { resume_file(mut w, false, false)? }
+priv fn resume_sender(mut w: World) needs { Everything } fails { Wrong } { resume_file(mut w, true, false)? }
+priv fn resume_damaged(mut w: World) needs { Everything } fails { Wrong } { resume_file(mut w, false, true)? }
+
+priv fn resume_folder(mut w: World) needs { Everything } fails { Wrong } {
+    w.folder("f")?
+    for i in 0u64..5 { w.noise("f/$i", 60_000_000)? }
+    resume(mut w, "f", "f", false, false)?
+    expect(w.names("to")? == ["f"] && w.tree("to/f")? == w.tree("f")?, "the same folder")?
+}
+
+priv fn shrinks(mut w: World) needs { Everything } fails { Wrong } {
+    w.folder("from")?
+    w.noise("from/f", 400_000_000)?
+    let s = w.sender(false, ["from/f"])?
+    let r = w.receiver(false, ["-y"], CODE)?
+    w.wait_for_part("f", 5_000_000)?
+    try {
+        let fd = std.sys.Fs.open("${w.dir}/from/f", .ReadWriteCreateNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 1_000_000)?
+    } catch { e => fail broken(e, "shortening the file") }
+    let r_end = w.end(r)?
+    let s_end = w.end(s)?
+    expect(s_end.code == 7 && s_end.err.contains("got shorter"), "the sender to say why")?
+    expect(r_end.code == 6 && r_end.err.contains("could not be read") && !r_end.err.contains(w.dir), "the receiver to hear why, without paths")?
+    expect(w.size("to/f") is .None, "no broken file under the real name")?
+}
+
+/// Sizes and offsets that do not fit in 32 bits. The big file is a hole, so it costs no disk to send.
+priv fn huge(mut w: World) needs { Everything } fails { Wrong } {
+    w.folder("f")?
+    w.noise("f/z", 1000)?
+    try {
+        let fd = std.sys.Fs.open("${w.dir}/f/a", .CreateNew)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_at(fd, 4_400_000_000, "end")?
+    } catch { e => fail broken(e, "making a large file") }
+    fine(w.both(["f"], ["-y"])?)?
+    expect(w.tree("to/f")? == w.tree("f")?, "the same folder")?
+}

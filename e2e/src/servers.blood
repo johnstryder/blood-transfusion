@@ -1,0 +1,220 @@
+/// A mailbox server and a relay for the tests, so that they need nothing from outside. They speak
+/// the protocols of the public ones, but trust whoever connects: do not put them on a network.
+namespace e2e
+
+priv const MAILBOXES: u64 = 1_000_001
+priv const RELAY: u64 = 1_000_002
+priv const READ: u64 = 262_144
+
+/// What a connection is, once it has said.
+priv enum Role {
+    Greeting,
+    Mail { side: str, box: str },
+    /// Waiting for someone with the same token.
+    Waiting { token: str, side: str },
+    /// Joined to another connection: whatever comes in goes out there.
+    Joined { to: u64 },
+    Gone,
+}
+
+priv linear struct Guest {
+    fd: std.os.Fd,
+    relay: bool,
+    role: Role,
+    rx: std.bytes.Bytes,
+}
+
+priv struct Mail { box: str, side: str, phase: str, body: str }
+
+priv linear struct Hall {
+    poll: std.sys.Poller,
+    guests: Vec<Guest>,
+    mail: Vec<Mail>,
+    /// Everyone who has claimed a number, as `number/side`.
+    claims: std.Set<str>,
+    /// Where messages are kept, so that a restarted server still has them.
+    journal: str,
+}
+
+/// Serves until killed. Port 0 picks a free one; the ports in use are printed first.
+pub fn serve(mail_port: u16, relay_port: u16, journal: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let mail_door = std.sys.Net.listen(std.sys.SocketAddr.localhost(mail_port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move mail_door)
+    let relay_door = std.sys.Net.listen(std.sys.SocketAddr.localhost(relay_port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move relay_door)
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poll, mail_door.borrow(), std.sys.Token { raw: MAILBOXES }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut poll, relay_door.borrow(), std.sys.Token { raw: RELAY }, std.sys.Interest.of(.Readable))?
+    let h = Hall { poll, guests: Vec.new_linear<Guest>(), mail: [], claims: std.Set.new(), journal: journal.clone() }
+    defer Hall.close(move h)
+    h.reload()?
+    std.sys.Stdio.write_out("${std.sys.Net.local_port(mail_door)?} ${std.sys.Net.local_port(relay_door)?}\n")?
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let _ = std.sys.Poll.wait(mut h.poll, mut events, .None)?
+        for e in events {
+            if e.token.raw == MAILBOXES { h.enter(std.sys.Net.accept(mail_door)?, false)? }
+            else if e.token.raw == RELAY { h.enter(std.sys.Net.accept(relay_door)?, true)? }
+            else if h.listen_to(e.token.raw) is false { h.dismiss(e.token.raw) }
+        }
+    }
+}
+
+priv fn Hall.close(move h: Hall) needs { std.sys.Net, std.sys.Poll } {
+    let Hall { poll, guests, .. } = move h
+    transfusion.close_poll(mut poll)
+    Vec.drain_with(move guests) { move g =>
+        let Guest { fd, .. } = move g
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn Hall.reload(mut h: Hall) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(h.journal)? { return }
+    let text = try { std.sys.Fs.read_text(h.journal)? } catch {
+        std.Malformed { .. } => "",
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len() == 4 { h.mail.push(Mail { box: f[0].clone(), side: f[1].clone(), phase: f[2].clone(), body: f[3].clone() }) }
+    }
+}
+
+priv fn Hall.enter(mut h: Hall, move fd: std.os.Fd, relay: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let token = std.sys.Token { raw: h.guests.len() }
+    let watched = try std.sys.Poll.register_fd(mut h.poll, fd.borrow(), token, std.sys.Interest.of(.Readable))
+    h.guests.push_linear(Guest { fd, relay, role: .Greeting, rx: std.bytes.Bytes.new() })
+    watched?
+}
+
+priv fn Hall.dismiss(mut h: Hall, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let partner: Option<u64> = if h.guests[i].role is .Joined { to } { .Some(to) } else { .None }
+    h.guests[i].role = .Gone
+    let _ = try std.sys.Poll.deregister_fd(mut h.poll, h.guests[i].fd.borrow())
+    let _ = try std.sys.Net.shutdown_write(h.guests[i].fd)
+    if partner is .Some(to) { let _ = try std.sys.Net.shutdown_write(h.guests[to].fd) }
+}
+
+/// Handles what guest `i` sent. False when it is done with us.
+priv fn Hall.listen_to(mut h: Hall, i: u64) -> bool needs { std.sys.Net, std.sys.Fs } {
+    if h.guests[i].role is .Gone { return true }
+    let went: Result<bool, std.sys.IoError> = try {
+        let got = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(h.guests[i].fd, mut got, READ)? == 0 { return false }
+        h.guests[i].rx.push_bytes(got)
+        if h.guests[i].relay { h.relay(i)? } else { h.mailbox(i)? }
+    }
+    went.ok() ?? false
+}
+
+// Relay
+
+priv fn Hall.relay(mut h: Hall, i: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    if h.guests[i].role is .Joined { to } {
+        std.sys.Net.send(h.guests[to].fd, h.guests[i].rx)?
+        h.guests[i].rx.clear()
+        return true
+    }
+    let size = h.guests[i].rx.len()
+    let end = std.bytes.find_byte(h.guests[i].rx, 0, size, '\n')
+    if end == size { return true }
+    let words = std.text.from_utf8_lossy(h.guests[i].rx.view_range(0, end)).split(" ")
+    h.guests[i].rx.consume(end + 1)
+    if words.len() != 6 || words[0] != "please" || words[1] != "relay" { return false }
+    let (token, side) = (words[2].clone(), words[5].clone())
+    for j in 0..h.guests.len() {
+        let match_found = if h.guests[j].role is .Waiting { token: t, side: s } { t == token && s != side } else { false }
+        if match_found {
+            h.guests[i].role = .Joined { to: j }
+            h.guests[j].role = .Joined { to: i }
+            std.sys.Net.send(h.guests[i].fd, "ok\n")?
+            std.sys.Net.send(h.guests[j].fd, "ok\n")?
+            return true
+        }
+    }
+    h.guests[i].role = .Waiting { token, side }
+    true
+}
+
+// Mailbox
+
+priv fn Hall.mailbox(mut h: Hall, i: u64) -> bool needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    if h.guests[i].role is .Greeting {
+        let size = h.guests[i].rx.len()
+        let end = std.bytes.find(h.guests[i].rx, 0, size, b"\r\n\r\n")
+        if end == size { return true }
+        let key: str = ""
+        for line in std.text.from_utf8_lossy(h.guests[i].rx.view_range(0, end)).split("\r\n") {
+            if line.ascii_lower_str().starts_with("sec-websocket-key:") { key = line[18..].trim().clone() }
+        }
+        h.guests[i].rx.consume(end + 4)
+        std.sys.Net.send(h.guests[i].fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n")?
+        h.guests[i].role = .Mail { side: "", box: "" }
+        h.tell(i, "{\"type\":\"welcome\",\"welcome\":{},\"server_tx\":0}")?
+    }
+    loop {
+        match http.ws_decode_frame(h.guests[i].rx, 1_000_000) {
+            .Incomplete => return true,
+            .Frame { frame, consumed } => {
+                h.guests[i].rx.consume(consumed)
+                if frame.opcode == 8 { return false }
+                if frame.opcode == 9 { std.sys.Net.send(h.guests[i].fd, http.ws_encode_frame(true, 10, frame.payload, .None))? }
+                if frame.opcode == 1 || frame.opcode == 2 {
+                    let understood = try h.order(i, std.text.from_utf8_lossy(frame.payload))
+                    if understood is .Err(_) { return false }
+                }
+            },
+            _ => return false,
+        }
+    }
+}
+
+priv fn Hall.tell(h: Hall, i: u64, json: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(h.guests[i].fd, http.ws_encode_frame(true, 1, json, .None))?
+}
+
+priv struct Confused {}
+
+priv fn Hall.order(mut h: Hall, i: u64, json: str) needs { std.sys.Net, std.sys.Fs } fails { Confused } {
+    try {
+        let c = std.json.Cursor.new(json)
+        let kind = c.field("type")?.as_str()?
+        h.tell(i, "{\"type\":\"ack\",\"id\":${std.json.encode(c.str_or("id", "")?)},\"server_tx\":0}")?
+        let (side, box): (str, str) = if h.guests[i].role is .Mail { side, box } { (side.clone(), box.clone()) } else { ("", "") }
+        if kind == "bind" {
+            h.guests[i].role = .Mail { side: c.field("side")?.as_str()?, box: "" }
+        } else if kind == "allocate" {
+            h.tell(i, "{\"type\":\"allocated\",\"nameplate\":\"${h.claims.len() + 1}\",\"server_tx\":0}")?
+        } else if kind == "claim" {
+            let number = c.field("nameplate")?.as_str()?
+            h.claims.insert("$number/$side")
+            h.tell(i, "{\"type\":\"claimed\",\"mailbox\":\"box-$number\",\"server_tx\":0}")?
+        } else if kind == "release" {
+            h.tell(i, "{\"type\":\"released\",\"server_tx\":0}")?
+        } else if kind == "open" {
+            let opened = c.field("mailbox")?.as_str()?
+            for m in h.mail { if m.box == opened { h.tell(i, message(m))? } }
+            h.guests[i].role = .Mail { side, box: opened }
+        } else if kind == "add" {
+            let m = Mail { box, side, phase: c.field("phase")?.as_str()?, body: c.field("body")?.as_str()? }
+            let fd = std.sys.Fs.open(h.journal, .Append)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "${m.box}\t${m.side}\t${m.phase}\t${m.body}\n")?
+            for j in 0..h.guests.len() {
+                let there = if h.guests[j].role is .Mail { box: theirs, .. } { theirs == m.box } else { false }
+                if there { let _ = try h.tell(j, message(m)) }
+            }
+            h.mail.push(m)
+        } else if kind == "close" {
+            h.tell(i, "{\"type\":\"closed\",\"server_tx\":0}")?
+        } else if kind == "ping" {
+            h.tell(i, "{\"type\":\"pong\",\"pong\":${c.u64_or("ping", 0)?},\"server_tx\":0}")?
+        }
+    } catch { _ => fail Confused {} }
+}
+
+priv fn message(m: Mail) -> str {
+    "{\"type\":\"message\",\"side\":\"${m.side}\",\"phase\":${std.json.encode(m.phase)},\"body\":\"${m.body}\",\"id\":\"\",\"server_tx\":0,\"server_rx\":0}"
+}

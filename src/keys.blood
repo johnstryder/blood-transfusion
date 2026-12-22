@@ -1,0 +1,26 @@
+/// Everything derived from the shared key, by the names the wormhole protocol gives each purpose.
+namespace transfusion.keys
+
+/// HKDF-SHA256 with no salt, 32 bytes for `purpose`. A 32-byte expansion cannot fail.
+pub fn derive(key: [u8; 32], purpose: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    try { std.crypto.hkdf_sha256_expand_into(std.crypto.hkdf_sha256_extract(b"", key), purpose, mut out)? } catch {
+        _ => assert false,
+    }
+    out
+}
+
+/// The key for one mailbox message: unique to its sender and phase.
+pub fn phase_key(key: [u8; 32], side: str, phase: str) -> [u8; 32] {
+    let purpose = std.bytes.Bytes.with_capacity(96)
+    purpose.push_str("wormhole:phase:")
+    purpose.push_bytes(std.crypto.sha256(side))
+    purpose.push_bytes(std.crypto.sha256(phase))
+    derive(key, purpose)
+}
+
+test "phase keys match the reference" {
+    let key: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode("9cdd742979b3090c9a024d43b2be859b08aea7e49691b243b720a9ff9fe101c7", mut key)?
+    assert std.enc.hex_str(phase_key(key, "aabbccdd00", "version")) == "f8da94a4ea1cb03c3ecd9dd7c7e3df5f527bda30707fad959d95f7c185dca59c"
+}

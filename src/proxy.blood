@@ -1,0 +1,103 @@
+/// Reaching the mailbox server through an HTTP proxy, for networks that only let the web out.
+namespace transfusion.proxy
+
+priv const CONNECT_NS: u64 = 20_000_000_000
+
+/// The proxy the environment names for secure connections, unless `host` is exempt.
+pub fn for_host(host: str) -> Option<str> needs { std.sys.Env } {
+    let exempt = std.sys.Env.var("NO_PROXY") ?? (std.sys.Env.var("no_proxy") ?? "")
+    for rule in exempt.split(",") {
+        let r = rule.trim()
+        let suffix = if r.starts_with("*") { r[1..].clone() } else { r.clone() }
+        if suffix.is_empty() { continue }
+        let dotted = if suffix.starts_with(".") { suffix } else { ".$suffix" }
+        if r == "*" || ".$host".ends_with(dotted) { return .None }
+    }
+    let found = std.sys.Env.var("HTTPS_PROXY") ?? (std.sys.Env.var("https_proxy") ?? "")
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// Opens `wss://` address `url` through `proxy`.
+pub fn connect(url: str, proxy: str) -> http.WsConn needs { transfusion.Online } fails { transfusion.mailbox.Dropped } {
+    let target = try { http.ws_parse_url(url)? } catch { _ => fail dropped("that is not a WebSocket address") }
+    let via = try { http.parse_url(proxy)? } catch { _ => fail dropped("the proxy address in HTTPS_PROXY is not a URL") }
+    let deadline = std.sys.Clock.now() + CONNECT_NS
+    let via_port = if via.port == 0 { http.default_port(via.scheme) } else { via.port }
+    let fd = transfusion.dial.first(via.host, via_port, deadline) ?? fail dropped("the proxy at ${via.host} is not answering")
+    let port = if target.port == 0 { 443 } else { target.port }
+    let greeted = try tunnel(fd, "${target.host}:$port", deadline)
+    if greeted is .Err(d) {
+        let why = d.why.clone()
+        std.sys.Net.close_quiet(move fd)
+        fail dropped(why)
+    }
+    secure(move fd, target, deadline)?
+}
+
+priv fn dropped(why: str) -> transfusion.mailbox.Dropped { transfusion.mailbox.Dropped { why: why.clone() } }
+
+/// Asks for a tunnel and reads the answer one byte at a time, so that nothing past it is taken.
+priv fn tunnel(fd: std.os.Fd, authority: str, deadline: u64) needs { std.sys.Net }
+    fails { transfusion.mailbox.Dropped } {
+    try {
+        std.sys.Net.send(fd, "CONNECT $authority HTTP/1.1\r\nHost: $authority\r\n\r\n")?
+        let head = std.bytes.Bytes.with_capacity(512)
+        while !std.bytes.ends_with(head, b"\r\n\r\n") {
+            if head.len() > 8192 || std.sys.Net.recv_upto(fd, mut head, 1)? == 0 { fail dropped("the proxy hung up") }
+        }
+        if !std.bytes.starts_with(head, b"HTTP/1.1 200") && !std.bytes.starts_with(head, b"HTTP/1.0 200") {
+            fail dropped("the proxy refused")
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail dropped(kind.message()),
+        d => fail d,
+    }
+}
+
+/// TLS and the WebSocket upgrade, end to end with the server through the tunnel.
+priv fn secure(move fd: std.os.Fd, target: http.Url, deadline: u64) -> http.WsConn
+    needs { transfusion.Online } fails { transfusion.mailbox.Dropped } {
+    let prepared = try prepare(target)
+    match move prepared {
+        .Err(d) => {
+            std.sys.Net.close_quiet(move fd)
+            fail d
+        },
+        .Ok(ready) => {
+            let Ready { config, client, seed } = move ready
+            let hs = tls.io.Handshake.client_manual(config, move fd, seed, std.sys.Clock.wall())
+            try {
+                let socket = http.Socket.handshake(move hs, deadline)?
+                http.WsConn.from_socket(move socket, move client, deadline)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail dropped(kind.message()),
+                tls.Error.Cert { .. } => fail dropped("the server's certificate is not one this computer trusts"),
+                http.WsConnError.Transport(err) => fail dropped("$err"),
+                http.WsConnError.Protocol(err) => fail dropped("$err"),
+                _ => fail dropped("the secure connection could not be set up"),
+            }
+        },
+    }
+}
+
+priv struct Ready { config: tls.ClientConfig, client: http.WsClient, seed: [u8; 32] }
+
+priv fn prepare(target: http.Url) -> Ready needs { std.sys.Random, std.sys.TlsRoots }
+    fails { transfusion.mailbox.Dropped } {
+    let random = try { std.sys.Random.bytes(48)? } catch { _ => fail dropped("no random numbers") }
+    let seed: [u8; 32] = [0; 32]
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0u64..32 { seed[i] = random[i] }
+    for i in 0u64..16 { nonce[i] = random[32 + i] }
+    try {
+        let config = tls.ClientConfig {
+            server_name: tls.ServerName.parse(target.host)?, roots: tls.TrustStore.system()?, alpn: ["http/1.1"],
+        }
+        let client = http.WsClient.connect(target.host, target.target, nonce, [], .None, http.WsClientConfig {})?
+        Ready { config, client, seed }
+    } catch {
+        tls.BadServerName { .. } => fail dropped("the server's name is not valid"),
+        http.WsError.BadUrl { .. } => fail dropped("that is not a WebSocket address"),
+        _ => fail dropped("this computer's list of trusted certificates could not be read"),
+    }
+}

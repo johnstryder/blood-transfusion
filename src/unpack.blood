@@ -1,0 +1,248 @@
+/// Unpacking a received folder. The archive was made by someone else, so nothing in it is taken on
+/// trust: names cannot leave the new folder, links are never created, nothing is overwritten, and
+/// it cannot unpack to more than the sender said and the user agreed to.
+namespace transfusion.unpack
+
+priv const READ_SIZE: u64 = 262_144
+/// Bytes of file list accepted, room for a couple of million files.
+priv const MAX_CENTRAL: u64 = 268_435_456
+
+priv struct Item {
+    name: str,
+    method: u16,
+    crc: u32,
+    packed: u64,
+    len: u64,
+    at: u64,
+    mode: u32,
+    modified: Option<i64>,
+}
+
+@derive(Copy)
+pub struct Unpacked { pub files: u64, pub bytes: u64 }
+
+/// Unpacks the `size`-byte archive `fd` into the existing empty folder `into`, refusing one that
+/// holds more than `limit` bytes.
+pub fn unpack(fd: std.os.Fd, size: u64, into: str, limit: u64) -> Unpacked needs { std.sys.Fs } fails { transfusion.Stop } {
+    let items = read_list(fd, size)?
+    let total: u64 = 0
+    for item in items {
+        if item.len > limit - total { fail bad("it holds more than the sender announced") }
+        total += item.len
+    }
+    let done = Unpacked { files: 0, bytes: total }
+    let made: std.Set<str> = std.Set.new()
+    for item in items {
+        let path = place(into, item.name)?
+        if item.name.ends_with("/") {
+            make_folder(path)?
+            continue
+        }
+        let parent: str = path[0..std.bytes.rfind_byte(path, '/') ?? 0].clone()
+        if !made.contains(parent) {
+            make_folder(parent)?
+            made.insert(parent)
+        }
+        extract(fd, size, item, path)?
+        done.files += 1
+    }
+    done
+}
+
+priv fn bad(why: str) -> transfusion.Stop { transfusion.stop(.Peer, "The folder that arrived cannot be unpacked: $why.") }
+
+/// Where `name` goes under `into`, or a refusal if any part of it points elsewhere.
+priv fn place(into: str, name: str) -> str fails { transfusion.Stop } {
+    let trimmed = if name.ends_with("/") { name[0..name.len() - 1].clone() } else { name.clone() }
+    let out = into.clone()
+    for part in trimmed.split("/") {
+        if !transfusion.text.safe_component(part) {
+            fail bad("it contains the unsafe name \"${transfusion.text.shown(name)}\"")
+        }
+        out.push("/")
+        out.push(part)
+    }
+    out
+}
+
+priv fn make_folder(path: str) needs { std.sys.Fs } fails { transfusion.Stop } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        e => fail transfusion.file_stop("Cannot create ${transfusion.text.shown(path)}", e),
+    }
+}
+
+priv fn read(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { transfusion.Stop } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    while b.len() < len {
+        let got = try { std.sys.Fs.read_at(fd, at + b.len(), len - b.len(), mut b)? } catch {
+            e => fail transfusion.file_stop("Cannot read back what arrived", e),
+        }
+        if got == 0 { fail bad("it is cut short") }
+    }
+    b
+}
+
+/// Reads the archive's list of contents, which sits at its end.
+priv fn read_list(fd: std.os.Fd, size: u64) -> Vec<Item> needs { std.sys.Fs } fails { transfusion.Stop } {
+    if size < 22 { fail bad("it is not a zip archive") }
+    let tail_len = std.num.min(size, 65_557)
+    let tail_at = size - tail_len
+    let tail = read(fd, tail_at, tail_len)?
+    let end = std.bytes.rfind(tail.view_range(0, tail_len), b"PK\x05\x06") ?? fail bad("it is not a zip archive")
+    if end + 22 > tail_len { fail bad("it is cut short") }
+    let count = std.bytes.load_u16_le(tail, end + 10).to_u64()
+    let central = std.bytes.load_u32_le(tail, end + 12).to_u64()
+    let central_at = std.bytes.load_u32_le(tail, end + 16).to_u64()
+    if count == 0xffff || central == 0xffff_ffff || central_at == 0xffff_ffff {
+        if end >= 20 && std.bytes.load_u32_le(tail, end - 20) == 0x07064b50 {
+            let at = std.bytes.load_u64_le(tail, end - 12)
+            if at > size - 22 || size - at < 56 { fail bad("its list of contents is damaged") }
+            let big = read(fd, at, 56)?
+            if std.bytes.load_u32_le(big, 0) != 0x06064b50 { fail bad("its list of contents is damaged") }
+            count = std.bytes.load_u64_le(big, 32)
+            central = std.bytes.load_u64_le(big, 40)
+            central_at = std.bytes.load_u64_le(big, 48)
+        }
+    }
+    if central > size || central_at > size - central || central > MAX_CENTRAL { fail bad("its list of contents is damaged") }
+    let list = read(fd, central_at, central)?
+    let items: Vec<Item> = []
+    let at: u64 = 0
+    for _i in 0..count {
+        if central - at < 46 || std.bytes.load_u32_le(list, at) != 0x02014b50 { fail bad("its list of contents is damaged") }
+        let name_len = std.bytes.load_u16_le(list, at + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(list, at + 30).to_u64()
+        let whole = 46 + name_len + extra_len + std.bytes.load_u16_le(list, at + 32).to_u64()
+        if central - at < whole { fail bad("its list of contents is damaged") }
+        items.push(read_item(list.view_range(at, at + whole), name_len, extra_len)?)
+        at += whole
+    }
+    items
+}
+
+priv fn read_item(h: [u8], name_len: u64, extra_len: u64) -> Item fails { transfusion.Stop } {
+    let flags = std.bytes.load_u16_le(h, 8)
+    if flags & 1 != 0 { fail bad("it is password-protected") }
+    let name = try { std.bytes.to_str(h[46..46 + name_len])? } catch { _ => fail bad("a file name in it is not UTF-8") }
+    let attributes = std.bytes.load_u32_le(h, 38)
+    let on_unix = h[5] == 3
+    let item = Item {
+        name, method: std.bytes.load_u16_le(h, 10), crc: std.bytes.load_u32_le(h, 16),
+        packed: std.bytes.load_u32_le(h, 20).to_u64(), len: std.bytes.load_u32_le(h, 24).to_u64(),
+        at: std.bytes.load_u32_le(h, 42).to_u64(), mode: if on_unix { attributes >> 16 } else { 0 }, modified: .None,
+    }
+    let at = 46 + name_len
+    let end = at + extra_len
+    while end - at >= 4 {
+        let id = std.bytes.load_u16_le(h, at)
+        let len = std.bytes.load_u16_le(h, at + 2).to_u64()
+        at += 4
+        if end - at < len { break }
+        if id == 1 { read_zip64(mut item, h[at..at + len])? }
+        if id == 0x5455 && len >= 5 && h[at] & 1 == 1 { item.modified = .Some(std.bytes.load_i32_le(h, at + 1).to_i64()) }
+        at += len
+    }
+    item
+}
+
+/// Replaces the fields that did not fit in 32 bits, in the order the format lists them.
+priv fn read_zip64(mut item: Item, field: [u8]) fails { transfusion.Stop } {
+    let at: u64 = 0
+    if item.len == 0xffff_ffff { item.len = next_u64(field, mut at)? }
+    if item.packed == 0xffff_ffff { item.packed = next_u64(field, mut at)? }
+    if item.at == 0xffff_ffff { item.at = next_u64(field, mut at)? }
+}
+
+priv fn next_u64(field: [u8], mut at: u64) -> u64 fails { transfusion.Stop } {
+    if field.len() - at < 8 { fail bad("its list of contents is damaged") }
+    let v = std.bytes.load_u64_le(field, at)
+    at += 8
+    v
+}
+
+priv fn extract(fd: std.os.Fd, size: u64, item: Item, path: str) needs { std.sys.Fs } fails { transfusion.Stop } {
+    if size < 30 || item.at > size - 30 { fail bad("it is cut short") }
+    let header = read(fd, item.at, 30)?
+    if std.bytes.load_u32_le(header, 0) != 0x04034b50 { fail bad("its list of contents is damaged") }
+    let from = item.at + 30 + std.bytes.load_u16_le(header, 26).to_u64() + std.bytes.load_u16_le(header, 28).to_u64()
+    if from > size || item.packed > size - from { fail bad("it is cut short") }
+    let what = "Cannot write ${transfusion.text.shown(path)}"
+    let opened = try std.sys.Fs.open(path, .CreateNew)
+    match move opened {
+        .Err(e) => {
+            if e.kind is .Exists { fail bad("it contains \"${transfusion.text.shown(item.name)}\" twice") }
+            fail transfusion.file_stop(what, e)
+        },
+        .Ok(out) => {
+            defer std.sys.close_quiet(move out)
+            if item.method == 0 { copy_stored(fd, from, item, out, what)? }
+            else if item.method == 8 { inflate(fd, from, item, out, what)? }
+            else { fail bad("it uses a kind of compression this cannot read") }
+            // Execute bits survive; write access for others and set-user-id do not.
+            let mode = if item.mode & 0o777 == 0 { 0o644u32 } else { (item.mode & 0o755) | 0o600 }
+            try { std.sys.set_file_mode(out, mode)? } catch { std.sys.IoError { .. } => () }
+        },
+    }
+    if item.modified is .Some(seconds) {
+        let t = std.sys.FileTime.At(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+        try { std.sys.Fs.set_times(path, t, t)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+priv fn write(out: std.os.Fd, bytes: [u8], what: str) needs { std.sys.Fs } fails { transfusion.Stop } {
+    try { std.sys.Fs.write_all(out, bytes)? } catch { e => fail transfusion.file_stop(what, e) }
+}
+
+priv fn copy_stored(fd: std.os.Fd, from: u64, item: Item, out: std.os.Fd, what: str) needs { std.sys.Fs } fails { transfusion.Stop } {
+    if item.packed != item.len { fail bad("its list of contents is damaged") }
+    let crc: u32 = 0
+    let at: u64 = 0
+    while at < item.len {
+        let piece = read(fd, from + at, std.num.min(item.len - at, READ_SIZE))?
+        crc = std.hash.crc32_from(crc, piece)
+        write(out, piece, what)?
+        at += piece.len()
+    }
+    if crc != item.crc { fail damaged(item) }
+}
+
+priv fn damaged(item: Item) -> transfusion.Stop { bad("\"${transfusion.text.shown(item.name)}\" in it is damaged") }
+
+/// Zip and gzip wrap the same compressed data, and `std` can stream gzip in constant memory. So the
+/// data goes to it between a gzip header and a trailer made from the zip entry's own checksum and
+/// length, which the decoder then verifies.
+priv fn inflate(fd: std.os.Fd, from: u64, item: Item, out: std.os.Fd, what: str) needs { std.sys.Fs } fails { transfusion.Stop } {
+    let decoder = std.compress.gzip.Decoder.new()
+    let ready: Vec<u8> = []
+    let written: u64 = 0
+    let at: u64 = 0
+    let stage: u64 = 0
+    while stage < 3 {
+        let piece = std.bytes.Bytes.new()
+        if stage == 0 {
+            piece.push_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")
+            stage = 1
+        } else if at < item.packed {
+            piece = read(fd, from + at, std.num.min(item.packed - at, READ_SIZE))?
+            at += piece.len()
+        } else {
+            piece.push_u32_le(item.crc)
+            piece.push_u32_le((item.len & 0xffff_ffff).to_u32())
+            stage = 3
+        }
+        let pushed = try decoder.push_bounded(piece, READ_SIZE, mut ready)
+        if pushed is .Err(_) { fail damaged(item) }
+        while ready.len() > 0 {
+            if ready.len() > item.len - written { fail damaged(item) }
+            write(out, ready, what)?
+            written += ready.len()
+            ready.clear()
+            let more = try decoder.push_bounded(b"", READ_SIZE, mut ready)
+            if more is .Err(_) { fail damaged(item) }
+        }
+    }
+    let ended = try decoder.finish(mut ready)
+    if ended is .Err(_) || ready.len() > item.len - written { fail damaged(item) }
+    write(out, ready, what)?
+    if written + ready.len() != item.len { fail damaged(item) }
+}

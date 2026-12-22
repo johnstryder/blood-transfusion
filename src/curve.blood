@@ -1,0 +1,323 @@
+/// Edwards25519 group arithmetic for SPAKE2.
+///
+/// `std.crypto` signs with this curve but keeps its point operations private, and SPAKE2 needs them.
+/// Field elements are five 51-bit limbs. Everything that touches a secret scalar runs the same
+/// instructions whatever the scalar is: a fixed 256-step double-and-add with a masked select, over
+/// the unified addition law, which is complete on this curve and so needs no special cases.
+/// A handshake does four scalar multiplications, so this favours being easy to check over speed.
+namespace transfusion.curve
+
+/// A field element mod 2^255 - 19 as limbs of 51 bits, least significant first.
+@derive(Copy)
+pub struct Fe { priv l: [u64; 5] }
+
+/// A point in extended coordinates: x = X/Z, y = Y/Z, xy = T/Z.
+@derive(Copy)
+pub struct Point { priv x: Fe, priv y: Fe, priv z: Fe, priv t: Fe }
+
+/// A scalar below the group order, as little-endian 64-bit words.
+@derive(Copy)
+pub struct Scalar { priv w: [u64; 4] }
+
+/// Why 32 bytes were refused as a group element.
+@derive(Eq, Show, Copy)
+pub enum BadPoint { NotOnCurve, Identity, WrongSubgroup }
+
+priv const MASK51: u64 = 0x7ffffffffffff
+priv const FE_ZERO: Fe = Fe { l: [0, 0, 0, 0, 0] }
+priv const FE_ONE: Fe = Fe { l: [1, 0, 0, 0, 0] }
+priv const D: Fe = Fe { l: [0x34dca135978a3, 0x1a8283b156ebd, 0x5e7a26001c029, 0x739c663a03cbb, 0x52036cee2b6ff] }
+priv const D2: Fe = Fe { l: [0x69b9426b2f159, 0x35050762add7a, 0x3cf44c0038052, 0x6738cc7407977, 0x2406d9dc56dff] }
+priv const SQRT_M1: Fe = Fe { l: [0x61b274a0ea0b0, 0xd5a5fc8f189d, 0x7ef5e9cbd0c60, 0x78595a6804c9e, 0x2b8324804fc1d] }
+
+/// The prime group order L = 2^252 + 27742317777372353535851937790883648493.
+priv const ORDER: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000]
+
+priv const IDENTITY: Point = Point { x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO }
+
+/// The standard Ed25519 base point.
+pub const BASE: Point = Point {
+    x: Fe { l: [0x62d608f25d51a, 0x412a4b4f6592a, 0x75b7171a4b31d, 0x1ff60527118fe, 0x216936d3cd6e5] },
+    y: Fe { l: [0x6666666666658, 0x4cccccccccccc, 0x1999999999999, 0x3333333333333, 0x6666666666666] },
+    z: FE_ONE,
+    t: Fe { l: [0x68ab3a5b7dda3, 0xeea2a5eadbb, 0x2af8df483c27e, 0x332b375274732, 0x67875f0fd78b7] },
+}
+
+/// python-spake2's blinding element for the symmetric protocol, hashed from the seed "symmetric".
+/// Its discrete logarithm is unknown to everyone, which SPAKE2 depends on.
+pub const BLIND: Point = Point {
+    x: Fe { l: [0x5f47ad20d6103, 0x3d8de80e0fbc0, 0x592ec170ff49d, 0x3b0a191c1959c, 0x567bb5845ae1e] },
+    y: Fe { l: [0x11b7ce8da006f, 0x7de44b2774fc, 0x159e5e3d76071, 0xe6d89116914e, 0x71e6b86a54e87] },
+    z: FE_ONE,
+    t: Fe { l: [0x47ef24ea192ee, 0x2c58a016c0fa2, 0x4f6f216c9af65, 0x7d7b846b0ecbb, 0x63cb1d015f765] },
+}
+
+// Field
+
+/// Brings every limb back under 52 bits.
+@overflow(wrap)
+priv fn carry(a: [u64; 5]) -> Fe {
+    let c0 = a[0] >> 51
+    let r1 = a[1] + c0
+    let c1 = r1 >> 51
+    let r2 = a[2] + c1
+    let c2 = r2 >> 51
+    let r3 = a[3] + c2
+    let c3 = r3 >> 51
+    let r4 = a[4] + c3
+    let c4 = r4 >> 51
+    Fe { l: [(a[0] & MASK51) + c4 * 19, r1 & MASK51, r2 & MASK51, r3 & MASK51, r4 & MASK51] }
+}
+
+@overflow(wrap)
+priv fn add(a: Fe, b: Fe) -> Fe {
+    carry([a.l[0] + b.l[0], a.l[1] + b.l[1], a.l[2] + b.l[2], a.l[3] + b.l[3], a.l[4] + b.l[4]])
+}
+
+/// Subtracts after adding 4p, so no limb goes below zero.
+@overflow(wrap)
+priv fn sub(a: Fe, b: Fe) -> Fe {
+    carry([
+        a.l[0] + 0x1fffffffffffb4 - b.l[0], a.l[1] + 0x1ffffffffffffc - b.l[1],
+        a.l[2] + 0x1ffffffffffffc - b.l[2], a.l[3] + 0x1ffffffffffffc - b.l[3],
+        a.l[4] + 0x1ffffffffffffc - b.l[4],
+    ])
+}
+
+/// Adds the 128-bit product `a * b` to `(lo, hi)`.
+@inline(always)
+@overflow(wrap)
+priv fn mac(mut lo: u64, mut hi: u64, a: u64, b: u64) {
+    let p = std.u64.mul_wide(a, b)
+    let (s, c) = std.u64.add_carry(lo, p.lo, 0)
+    lo = s
+    hi = hi + p.hi + c
+}
+
+@overflow(wrap)
+priv fn mul(a: Fe, b: Fe) -> Fe {
+    let lo: [u64; 5] = [0, 0, 0, 0, 0]
+    let hi: [u64; 5] = [0, 0, 0, 0, 0]
+    for i in 0u64..5 {
+        for j in 0u64..5 {
+            // A limb product that lands past 2^255 wraps to the bottom multiplied by 19.
+            let wraps = i + j >= 5
+            let at = if wraps { i + j - 5 } else { i + j }
+            let y = if wraps { b.l[j] * 19 } else { b.l[j] }
+            mac(mut lo[at], mut hi[at], a.l[i], y)
+        }
+    }
+    let out: [u64; 5] = [0, 0, 0, 0, 0]
+    let c: u64 = 0
+    for i in 0u64..5 {
+        let (s, k) = std.u64.add_carry(lo[i], c, 0)
+        let h = hi[i] + k
+        out[i] = s & MASK51
+        c = (h << 13) | (s >> 51)
+    }
+    out[0] = out[0] + c * 19
+    carry(out)
+}
+
+priv fn sq(a: Fe) -> Fe { mul(a, a) }
+
+priv fn sq_n(a: Fe, n: u64) -> Fe {
+    let r = a
+    for _i in 0..n { r = sq(r) }
+    r
+}
+
+/// a^(2^250 - 1), the shared prefix of the inversion and square-root exponents; also a^11.
+priv fn pow_250(a: Fe) -> (Fe, Fe) {
+    let a2 = sq(a)
+    let a9 = mul(sq_n(a2, 2), a)
+    let a11 = mul(a9, a2)
+    let e5 = mul(sq(a11), a9)
+    let e10 = mul(sq_n(e5, 5), e5)
+    let e20 = mul(sq_n(e10, 10), e10)
+    let e40 = mul(sq_n(e20, 20), e20)
+    let e50 = mul(sq_n(e40, 10), e10)
+    let e100 = mul(sq_n(e50, 50), e50)
+    let e200 = mul(sq_n(e100, 100), e100)
+    (mul(sq_n(e200, 50), e50), a11)
+}
+
+/// a^(p - 2).
+priv fn invert(a: Fe) -> Fe {
+    let (e250, a11) = pow_250(a)
+    mul(sq_n(e250, 5), a11)
+}
+
+/// a^((p - 5) / 8).
+priv fn pow_p58(a: Fe) -> Fe {
+    let (e250, _) = pow_250(a)
+    mul(sq_n(e250, 2), a)
+}
+
+/// The unique encoding below p, little endian.
+@overflow(wrap)
+priv fn fe_bytes(a: Fe) -> [u8; 32] {
+    let r = carry(carry(a.l).l).l
+    // q is 1 exactly when r >= p: adding 19 then carries out of bit 255.
+    let q = (r[0] + 19) >> 51
+    q = (r[1] + q) >> 51
+    q = (r[2] + q) >> 51
+    q = (r[3] + q) >> 51
+    q = (r[4] + q) >> 51
+    let t0 = r[0] + 19 * q
+    let t1 = r[1] + (t0 >> 51)
+    let t2 = r[2] + (t1 >> 51)
+    let t3 = r[3] + (t2 >> 51)
+    let t4 = r[4] + (t3 >> 51)
+    t0 = t0 & MASK51
+    t1 = t1 & MASK51
+    t2 = t2 & MASK51
+    t3 = t3 & MASK51
+    t4 = t4 & MASK51
+    words_bytes([t0 | (t1 << 51), (t1 >> 13) | (t2 << 38), (t2 >> 26) | (t3 << 25), (t3 >> 39) | (t4 << 12)])
+}
+
+priv fn words_bytes(w: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0u64..32 { out[i] = (w[i / 8] >> (8 * (i % 8))).to_u8() }
+    out
+}
+
+/// Reads 255 bits, ignoring the sign bit.
+priv fn fe_from_bytes(b: [u8; 32]) -> Fe {
+    let w0 = std.bytes.load_u64_le(b, 0)
+    let w1 = std.bytes.load_u64_le(b, 8)
+    let w2 = std.bytes.load_u64_le(b, 16)
+    let w3 = std.bytes.load_u64_le(b, 24)
+    Fe {
+        l: [
+            w0 & MASK51, ((w0 >> 51) | (w1 << 13)) & MASK51, ((w1 >> 38) | (w2 << 26)) & MASK51,
+            ((w2 >> 25) | (w3 << 39)) & MASK51, (w3 >> 12) & MASK51,
+        ],
+    }
+}
+
+priv fn fe_eq(a: Fe, b: Fe) -> bool { std.crypto.ct_eq(fe_bytes(a), fe_bytes(b)) }
+
+// Points
+
+/// The unified addition law (add-2008-hwcd-3): right for every pair of points, doublings included.
+pub fn Point.plus(p: Point, q: Point) -> Point {
+    let a = mul(sub(p.y, p.x), sub(q.y, q.x))
+    let b = mul(add(p.y, p.x), add(q.y, q.x))
+    let c = mul(mul(p.t, D2), q.t)
+    let zz = mul(p.z, q.z)
+    let d = add(zz, zz)
+    let e = sub(b, a)
+    let f = sub(d, c)
+    let g = add(d, c)
+    let h = add(b, a)
+    Point { x: mul(e, f), y: mul(g, h), z: mul(f, g), t: mul(e, h) }
+}
+
+priv fn pick(mask: u64, a: Fe, b: Fe) -> Fe {
+    let r = b.l
+    for i in 0u64..5 { r[i] = std.crypto.ct_pick_u64(mask, a.l[i], b.l[i]) }
+    Fe { l: r }
+}
+
+/// `p` added to itself `w` times, in time independent of `w`.
+priv fn times_words(p: Point, w: [u64; 4]) -> Point {
+    let acc = IDENTITY
+    for i in 0u64..256 {
+        let at = 255 - i
+        let bit = (w[at / 64] >> (at % 64)) & 1
+        acc = acc.plus(acc)
+        let sum = acc.plus(p)
+        let m = std.crypto.ct_mask_u64(bit)
+        acc = Point { x: pick(m, sum.x, acc.x), y: pick(m, sum.y, acc.y), z: pick(m, sum.z, acc.z), t: pick(m, sum.t, acc.t) }
+    }
+    acc
+}
+
+pub fn Point.times(p: Point, s: Scalar) -> Point { times_words(p, s.w) }
+
+pub fn Point.to_bytes(p: Point) -> [u8; 32] {
+    let zi = invert(p.z)
+    let x = fe_bytes(mul(p.x, zi))
+    let y = fe_bytes(mul(p.y, zi))
+    y[31] = y[31] | ((x[0] & 1) << 7)
+    y
+}
+
+priv fn is_identity(p: Point) -> bool { fe_eq(p.x, FE_ZERO) && fe_eq(p.y, p.z) }
+
+/// Decodes a peer's point, accepting only canonical members of the prime-order subgroup. A point of
+/// small order would let an attacker learn about or fix the key without knowing the code.
+pub fn Point.from_bytes(b: [u8; 32]) -> Point fails { BadPoint } {
+    let y = fe_from_bytes(b)
+    let yy = sq(y)
+    let u = sub(yy, FE_ONE)
+    let v = add(mul(D, yy), FE_ONE)
+    // x = u v^3 (u v^7)^((p-5)/8), corrected by sqrt(-1) when that lands on the other root.
+    let v3 = mul(sq(v), v)
+    let v7 = mul(sq(v3), v)
+    let x = mul(mul(u, v3), pow_p58(mul(u, v7)))
+    let vxx = mul(v, sq(x))
+    if !fe_eq(vxx, u) {
+        if !fe_eq(vxx, sub(FE_ZERO, u)) { fail BadPoint.NotOnCurve }
+        x = mul(x, SQRT_M1)
+    }
+    if fe_bytes(x)[0] & 1 != b[31] >> 7 { x = sub(FE_ZERO, x) }
+    let p = Point { x, y, z: FE_ONE, t: mul(x, y) }
+    if !std.crypto.ct_eq(p.to_bytes(), b) { fail BadPoint.NotOnCurve }
+    if is_identity(p) { fail BadPoint.Identity }
+    if !is_identity(times_words(p, ORDER)) { fail BadPoint.WrongSubgroup }
+    p
+}
+
+// Scalars
+
+/// Subtracts the order from `a` when `a` is not below it, without branching.
+@overflow(wrap)
+priv fn sub_order(a: [u64; 4]) -> [u64; 4] {
+    let r = a
+    let borrow: u64 = 0
+    for i in 0u64..4 {
+        let d1 = a[i] - ORDER[i]
+        let b1 = std.crypto.ct_borrow_u64(a[i], ORDER[i], d1)
+        let d2 = d1 - borrow
+        let b2 = std.crypto.ct_borrow_u64(d1, borrow, d2)
+        r[i] = d2
+        borrow = b1 | b2
+    }
+    let keep = std.crypto.ct_mask_u64(borrow)
+    for i in 0u64..4 { r[i] = std.crypto.ct_pick_u64(keep, a[i], r[i]) }
+    r
+}
+
+/// A big-endian integer of any length, reduced mod the group order.
+@overflow(wrap)
+pub fn Scalar.from_be_bytes(b: [u8]) -> Scalar {
+    let r: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..b.len() * 8 {
+        let bit = ((b[i / 8] >> (7 - (i % 8)).to_u8()) & 1).to_u64()
+        r = sub_order([
+            (r[0] << 1) | bit, (r[1] << 1) | (r[0] >> 63), (r[2] << 1) | (r[1] >> 63), (r[3] << 1) | (r[2] >> 63),
+        ])
+    }
+    Scalar { w: r }
+}
+
+/// The order minus `s`, so that `p.times(s.negate())` undoes `p.times(s)`.
+@overflow(wrap)
+pub fn Scalar.negate(s: Scalar) -> Scalar {
+    let r: [u64; 4] = [0, 0, 0, 0]
+    let borrow: u64 = 0
+    for i in 0u64..4 {
+        let d1 = ORDER[i] - s.w[i]
+        let b1 = std.crypto.ct_borrow_u64(ORDER[i], s.w[i], d1)
+        let d2 = d1 - borrow
+        let b2 = std.crypto.ct_borrow_u64(d1, borrow, d2)
+        r[i] = d2
+        borrow = b1 | b2
+    }
+    Scalar { w: r }
+}
+
+pub fn Scalar.to_bytes(s: Scalar) -> [u8; 32] { words_bytes(s.w) }

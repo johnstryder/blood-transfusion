@@ -1,0 +1,111 @@
+/// Vectors made with python-spake2 0.9 and PyNaCl, the libraries behind the reference client.
+namespace transfusion.crypto_tests
+
+priv const APP: str = "lothar.com/wormhole/text-or-file-xfer"
+priv const CODE: str = "4-purple-sausages"
+priv const ENTROPY_A: str = "1f40fc92da241694750979ee6cf582f2d5d7d28e18335de05abc54d0560e0f5302860c652bf08d560252aa5e74210546f369fbbbce8c12cfc7957b2652fe9a75"
+priv const ENTROPY_B: str = "5267768822ee624d48fce15ec5ca79cbd602cb7f4c2157a516556991f22ef8c7b5ef7b18d1ff41c59370efb0858651d44a936c11b7b144c48fe04df3c6a3e8da"
+priv const MESSAGE_A: str = "53db0b06bb23d03e2483d60e800804c3fa71ecded393bf2e16c41f6ab383466288"
+priv const MESSAGE_B: str = "53e0a6f8f9c204c5f010331c863b914b5bff5a79ce1ba60b83535784c5eb30c590"
+priv const SHARED: str = "9cdd742979b3090c9a024d43b2be859b08aea7e49691b243b720a9ff9fe101c7"
+
+priv fn hex(b: [u8]) -> str { std.enc.hex_str(b) }
+
+test "SPAKE2 agrees with the reference in both directions" {
+    let a = transfusion.spake2.start(CODE, APP, std.enc.hex_decode_vec(ENTROPY_A)?)?
+    let b = transfusion.spake2.start(CODE, APP, std.enc.hex_decode_vec(ENTROPY_B)?)?
+    assert hex(a.message()) == MESSAGE_A
+    assert hex(b.message()) == MESSAGE_B
+    assert hex(transfusion.spake2.Exchange.finish(move a, std.enc.hex_decode_vec(MESSAGE_B)?)?) == SHARED
+    assert hex(transfusion.spake2.Exchange.finish(move b, std.enc.hex_decode_vec(MESSAGE_A)?)?) == SHARED
+}
+
+test "a different code gives a different key and no error" {
+    let a = transfusion.spake2.start("4-purple-sausage", APP, std.enc.hex_decode_vec(ENTROPY_A)?)?
+    assert hex(transfusion.spake2.Exchange.finish(move a, std.enc.hex_decode_vec(MESSAGE_B)?)?) != SHARED
+}
+
+priv fn refusal(inbound: [u8]) -> Option<transfusion.spake2.Refused> {
+    try {
+        let a = transfusion.spake2.start(CODE, APP, std.enc.hex_decode_vec(ENTROPY_A)?)?
+        let _ = transfusion.spake2.Exchange.finish(move a, inbound)?
+        .None
+    } catch {
+        transfusion.spake2.Refused.Malformed => .Some(.Malformed),
+        transfusion.spake2.Refused.BadElement => .Some(.BadElement),
+        transfusion.spake2.Refused.Reflected => .Some(.Reflected),
+        _ => .None,
+    }
+}
+
+test "SPAKE2 refuses reflected, short and wrong-side messages" {
+    assert refusal(std.enc.hex_decode_vec(MESSAGE_A)?) == .Some(.Reflected)
+    assert refusal(b"S") == .Some(.Malformed)
+    let flipped = std.enc.hex_decode_vec(MESSAGE_B)?
+    flipped[0] = 'A'
+    assert refusal(flipped) == .Some(.Malformed)
+}
+
+test "SPAKE2 refuses small-order, off-curve and non-canonical points" {
+    let zeros = "0000000000000000000000000000000000000000000000000000000000000000"
+    for point in [
+        // identity, order 2, order 4, y = 2 (not on the curve), y = p + 1, and an order-8 point
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        zeros,
+        "0200000000000000000000000000000000000000000000000000000000000000",
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+    ] {
+        assert refusal(std.enc.hex_decode_vec("53$point")?) == .Some(.BadElement)
+    }
+}
+
+priv fn pattern(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push(((i * 7 + 3) & 255).to_u8()) }
+    v
+}
+
+priv fn counting(from: u64, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push((from + i).to_u8()) }
+    v
+}
+
+test "secretbox matches libsodium at every size class" {
+    for row in [
+        (0u64, "e59d55482053528323074dee8085bb8c755104982986e9348fe4a15881443150"),
+        (1u64, "1a4ae859e9eed1e3987d5deed8c6dfacc946e060451434db83d559c727d13121"),
+        (31u64, "9530e5099287cd94889b7ca34b9d881641db89c1344722a8c0d92b10abb69078"),
+        (32u64, "3f76388aea7b7fc5bd1b6701bd5021fbb336dcddf60df21c159f113b81789764"),
+        (33u64, "ae05114b7bd266953a4b543a09b84a12ee33335f5807149dbb949e6fe7477631"),
+        (64u64, "d329074aed49c1ee6557a7c4dbc14a772a6728dafd6ae4b7b721544909dc2f25"),
+        (200u64, "4d8a95757baa91c541782adee04e4ba0ea5a782d4de8ef34f75d7aa2db13a6ec"),
+        (1000u64, "14472edd91a8a26b10fda96d2ff0cba37deb24f7d5318b5e804f2708e0f4536e"),
+        (5000u64, "7cdef89ba1b30a70a89c207661d2f3f545e37cad5d9bf8d3bc36655b81d9aa86"),
+    ] {
+        let message = pattern(row.0)
+        let boxed = pattern(row.0 + 16)
+        transfusion.secretbox.seal(counting(0, 32), counting(100, 24), message, mut boxed)
+        assert hex(std.crypto.sha256(boxed)) == row.1
+        let back = counting(0, 0)
+        for _i in 0..row.0 { back.push(0) }
+        transfusion.secretbox.open(counting(0, 32), counting(100, 24), boxed, mut back)?
+        assert std.bytes.eq(back, message)
+    }
+}
+
+test "changing any one bit of a box is caught" (seed: u64, mut random: std.Tape) {
+    let n = random.pick(900)
+    let boxed = pattern(n + 16)
+    transfusion.secretbox.seal(counting(0, 32), counting(100, 24), pattern(n), mut boxed)
+    let at = random.pick(n + 16)
+    boxed[at] = boxed[at] ^ (1u8 << random.pick(8).to_u8())
+    let out = pattern(n)
+    let caught = try {
+        transfusion.secretbox.open(counting(0, 32), counting(100, 24), boxed, mut out)?
+        false
+    } catch { transfusion.secretbox.Forged {} => true }
+    assert caught
+}

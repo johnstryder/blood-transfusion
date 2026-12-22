@@ -1,0 +1,21 @@
+namespace transfusion
+
+/// What talking to the mailbox server takes.
+pub bundle Online = {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+}
+
+/// Who is on the other end of the output: a person at a terminal, or a program such as the desktop
+/// app, which gets one JSON object per line on standard output and answers questions with a line of
+/// `yes` or `no` on standard input.
+pub service Voice {
+    fn json() -> bool;
+}
+
+pub layer Voice.Person: Voice { fn json() -> bool { false } }
+pub layer Voice.Program: Voice { fn json() -> bool { true } }
+
+/// What talking to whoever started this takes.
+pub bundle Console = { std.sys.Stdio, std.sys.Env, Voice }
+
+pub fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut p) }

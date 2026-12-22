@@ -1,0 +1,13 @@
+/// Blood Transfusion: encrypted file transfer between two computers with a short spoken code.
+/// Speaks the magic-wormhole protocols, so either end can be another wormhole client.
+Package {
+    name: "transfusion"
+    version: "0.1.0"
+    src: "src"
+    entry: "transfusion.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] },
+    ]
+}

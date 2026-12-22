@@ -1,0 +1,140 @@
+/// The terminal. Everything for people goes to standard error; standard output carries only
+/// received text, so it can be piped. For a program, everything goes to standard output as events.
+namespace transfusion.ui
+
+priv const BAR: u64 = 24
+priv const REDRAW_NS: u64 = 100_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+/// Tells a person something. A program gets it as a `note`.
+pub fn say(line: str) needs { transfusion.Console } { tell(line, "note", "\"text\":${std.json.encode(line)}") }
+
+/// Tells a person `line`, or a program the event `name` with `fields`, JSON members without braces.
+pub fn tell(line: str, name: str, fields: str) needs { transfusion.Console } {
+    if !transfusion.Voice.json() { std.sys.Stdio.eprintln(line) }
+    else { event(name, fields) }
+}
+
+/// Something only a program is told.
+pub fn event(name: str, fields: str) needs { transfusion.Console } {
+    if !transfusion.Voice.json() { return }
+    let comma = if fields.is_empty() { "" } else { "," }
+    try { std.sys.Stdio.write_out("{\"event\":\"$name\"$comma$fields}\n")? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Until when to wait for the other side before asking again. A person can close the terminal; for
+/// a program, this checks every few seconds that it is still there, and stops if not.
+pub fn patience() -> u64 needs { transfusion.Console, std.sys.Clock } fails { transfusion.Stop } {
+    if !transfusion.Voice.json() { return std.u64.MAX }
+    try { std.sys.Stdio.write_out("{\"event\":\"waiting\"}\n")? } catch {
+        std.sys.IoError { .. } => fail transfusion.stop(.Declined, "The program that started this is gone."),
+    }
+    std.sys.Clock.now() + 5 * SECOND
+}
+
+priv fn colored() -> bool needs { transfusion.Console } {
+    !transfusion.Voice.json() && std.sys.Stdio.is_tty(2) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+}
+
+pub fn bold(s: str) -> str needs { transfusion.Console } { if colored() { "\u{1b}[1m$s\u{1b}[0m" } else { s.clone() } }
+
+/// Whether there is a person to ask.
+pub fn can_ask() -> bool needs { transfusion.Console } { transfusion.Voice.json() || std.sys.Stdio.is_tty(0) }
+
+/// Asks for a line of text. Nothing at end of input.
+pub fn ask(prompt: str) -> Option<str> needs { transfusion.Console } {
+    if transfusion.Voice.json() { event("ask", "\"question\":${std.json.encode(prompt)}") } else { show_line(prompt) }
+    let line = std.bytes.Bytes.new()
+    loop {
+        let got = (try std.sys.Stdio.read_in(mut line)).ok() ?? 0
+        if got == 0 && line.is_empty() { return .None }
+        if got == 0 || line.byte(line.len() - 1) == '\n' { break }
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move line).trim().clone())
+}
+
+/// Asks a yes-or-no question; Enter means yes.
+pub fn agree(question: str) -> bool needs { transfusion.Console } {
+    loop {
+        let hint = if transfusion.Voice.json() { "" } else { " [Y/n] " }
+        let answer = (ask("$question$hint") ?? "no").ascii_lower_str()
+        if answer == "" || answer == "y" || answer == "yes" { return true }
+        if answer == "n" || answer == "no" { return false }
+    }
+}
+
+/// One line that shows how far a transfer is. Nothing is drawn unless a person is watching.
+pub struct Progress {
+    priv total: u64,
+    priv done: u64,
+    /// Bytes that were already there from an earlier attempt.
+    priv base: u64,
+    priv started: u64,
+    priv drawn: u64,
+    priv live: bool,
+    priv color: bool,
+    /// A moving mark for the current speed, renewed every couple of seconds.
+    priv mark_at: u64,
+    priv mark_done: u64,
+    priv speed: u64,
+}
+
+pub fn Progress.start(total: u64, base: u64) -> Progress needs { transfusion.Console, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    Progress {
+        total, done: base, base, started: now, drawn: 0, live: transfusion.Voice.json() || std.sys.Stdio.is_tty(2), color: colored(), mark_at: now,
+        mark_done: base, speed: 0,
+    }
+}
+
+pub fn Progress.add(mut p: Progress, n: u64) needs { transfusion.Console, std.sys.Clock } {
+    p.done += n
+    if !p.live { return }
+    let now = std.sys.Clock.now()
+    if now - p.drawn < REDRAW_NS { return }
+    p.drawn = now
+    let span = now - p.mark_at
+    if span >= SECOND / 2 {
+        let recent = rate(p.done - p.mark_done, span)
+        p.speed = if p.speed == 0 { recent } else { (p.speed * 2 + recent) / 3 }
+        p.mark_at = now
+        p.mark_done = p.done
+    }
+    if transfusion.Voice.json() { event("progress", "\"done\":${p.done},\"total\":${p.total},\"speed\":${p.speed}") }
+    else { show_line("\r\u{1b}[2K${p.line()}") }
+}
+
+priv fn show_line(s: str) needs { transfusion.Console } {
+    try { std.sys.Stdio.write_err_bytes(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn rate(bytes: u64, ns: u64) -> u64 { bytes * 1000 / std.num.max(ns / 1_000_000, 1) }
+
+/// `██████░░░░  42%  1.1 of 2.6 GB  84 MB/s  18 s left`
+priv fn Progress.line(p: Progress) -> str {
+    let part = if p.total == 0 { 1000 } else { p.done * 1000 / p.total }
+    let full = std.num.min(part * BAR / 1000, BAR)
+    let bar = std.text.repeat("█", full)
+    let rest = std.text.repeat("░", BAR - full)
+    let out: str = if p.color { "  \u{1b}[31m$bar\u{1b}[2m$rest\u{1b}[0m" } else { "  $bar$rest" }
+    out.push("  ${part / 10}%  ${transfusion.text.size(p.done)} of ${transfusion.text.size(p.total)}")
+    if p.speed > 0 {
+        out.push("  ${transfusion.text.size(p.speed)}/s")
+        out.push("  ${transfusion.text.duration((p.total - std.num.min(p.done, p.total)) / p.speed + 1)} left")
+    }
+    out
+}
+
+/// Clears the line.
+pub fn Progress.stop(p: Progress) needs { transfusion.Console } {
+    if p.live && !transfusion.Voice.json() { show_line("\r\u{1b}[2K") }
+}
+
+/// `4.2 GB in 48 s (88 MB/s)`, counting only what moved this time.
+pub fn Progress.summary(p: Progress) -> str needs { std.sys.Clock } {
+    let took = std.sys.Clock.now() - p.started
+    let moved = p.done - p.base
+    let time = if took < SECOND { "under a second" } else { transfusion.text.duration(took / SECOND) }
+    if took < SECOND { "${transfusion.text.size(moved)} in $time" }
+    else { "${transfusion.text.size(moved)} in $time (${transfusion.text.size(rate(moved, took))}/s)" }
+}

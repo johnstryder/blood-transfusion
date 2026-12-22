@@ -1,0 +1,122 @@
+/// The encrypted conversation inside a mailbox: agreeing on a key from the code, then trading
+/// messages that only the other holder of the code can read.
+namespace transfusion.mailbox
+
+/// Everything known once both sides have shown they share the code.
+pub struct Bond {
+    priv key: [u8; 32],
+    priv sent: u64,
+    priv heard: u64,
+    /// The other side is this program too, and can pick up a broken transfer where it stopped.
+    pub resumes: bool,
+    /// Whether there is a key at all, and so someone to talk to.
+    pub made: bool,
+}
+
+/// Before the two sides have met.
+pub fn Bond.none() -> Bond { Bond { key: [0; 32], sent: 0, heard: 0, resumes: false, made: false } }
+
+/// How long the other side gets to answer once it has shown up.
+priv const PARTNER_NS: u64 = 120_000_000_000
+priv const NONCE: u64 = 24
+
+/// Sends our half of the key exchange for `code`.
+pub fn Mailbox.begin(mut m: Mailbox, code: str) -> transfusion.spake2.Exchange needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    let entropy = transfusion.random_bytes(transfusion.spake2.ENTROPY_LEN)?
+    let x = try { transfusion.spake2.start(code, APP_ID, entropy)? } catch {
+        _ => fail transfusion.stop(.Usage, "That code cannot be used."),
+    }
+    m.post("pake", "{\"pake_v1\":\"${std.enc.hex_str(x.message())}\"}")?
+    x
+}
+
+/// Finishes the exchange with the other side's half and checks that both used the same code.
+pub fn Mailbox.bond(mut m: Mailbox, move x: transfusion.spake2.Exchange, theirs: Message) -> Bond needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    // Both sides are here, so the number can go back; nobody else can now join under it.
+    m.release()?
+    let key = try {
+        let text = std.bytes.to_str(theirs.body)?
+        let inbound = std.enc.hex_decode_vec(std.json.Cursor.new(text).field("pake_v1")?.as_str()?)?
+        transfusion.spake2.Exchange.finish(move x, inbound)?
+    } catch { _ => fail wrong_code() }
+    m.post_sealed(key, "version", "{\"app_versions\":{\"transfusion\":{\"resume\":1}}}")?
+    let deadline = std.sys.Clock.now() + PARTNER_NS
+    let .Some(answer) = m.wait_for("version", deadline)? else {
+        fail transfusion.stop(.Network, "The other computer went quiet before the transfer could start.")
+    }
+    let text = unseal(key, answer) ?? fail wrong_code()
+    Bond { key, sent: 0, heard: 0, resumes: can_resume(text), made: true }
+}
+
+priv fn wrong_code() -> transfusion.Stop {
+    transfusion.stop(.WrongCode, "The codes do not match. That code is now used up: start again with a new one.\nIf it was typed correctly, someone else may have tried to guess it.")
+}
+
+priv fn can_resume(version: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(version)
+        if c.opt_field("app_versions")? is .Some(apps) && apps.opt_field("transfusion")? is .Some(us) { return us.u64_or("resume", 0)? >= 1 }
+        false
+    } catch { _ => false }
+}
+
+/// Sends `json` to the other side.
+pub fn Mailbox.say(mut m: Mailbox, mut b: Bond, json: str) needs { transfusion.Online } fails { transfusion.Stop } {
+    let phase = "${b.sent}"
+    b.sent += 1
+    m.post_sealed(b.key, phase, json)?
+}
+
+/// The other side's next message, or nothing by `deadline`. A message that says it gave up is a
+/// failure here.
+pub fn Mailbox.hear(mut m: Mailbox, mut b: Bond, deadline: u64) -> Option<str> needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    let .Some(msg) = m.wait_for("${b.heard}", deadline)? else { return .None }
+    b.heard += 1
+    let text = unseal(b.key, msg) ?? fail wrong_code()
+    let gave_up = try { std.json.Cursor.new(text).opt_str("error")? } catch { std.json.Bad { .. } => fail unreadable() }
+    if gave_up is .Some(why) {
+        if why == "transfer rejected" { fail transfusion.stop(.Declined, "The other side declined the transfer.") }
+        fail transfusion.stop(.Peer, "The other side stopped: ${transfusion.text.shown(why)}")
+    }
+    .Some(text)
+}
+
+pub fn unreadable() -> transfusion.Stop { transfusion.stop(.Peer, "The other side sent something this version does not understand.") }
+
+/// A short fingerprint of the key. If two people read the same one to each other, nobody is between
+/// them.
+pub fn Bond.verifier(b: Bond) -> str {
+    let hex = std.enc.hex_str(transfusion.keys.derive(b.key, "wormhole:verifier"))
+    let out: str = ""
+    for i in 0u64..16 {
+        if i > 0 { out.push(" ") }
+        out.push(hex[4 * i..4 * i + 4])
+    }
+    out
+}
+
+/// The key that protects the file itself.
+pub fn Bond.transit_key(b: Bond) -> [u8; 32] { transfusion.keys.derive(b.key, "$APP_ID/transit-key") }
+
+priv fn Mailbox.post_sealed(mut m: Mailbox, key: [u8; 32], phase: str, json: str) needs { transfusion.Online }
+    fails { transfusion.Stop } {
+    let nonce = transfusion.random_bytes(NONCE)?
+    let body = std.bytes.Bytes.zeroed(NONCE + transfusion.secretbox.TAG_LEN + json.len())
+    body.copy_from_slice(0, nonce, 0, NONCE)
+    transfusion.secretbox.seal(transfusion.keys.phase_key(key, m.side, phase), nonce, json, mut body.slice_mut(NONCE, body.len()))
+    m.post(phase, body)?
+}
+
+/// The text of a sealed message, or nothing if it was not made with our key.
+priv fn unseal(key: [u8; 32], msg: Message) -> Option<str> {
+    if msg.body.len() < NONCE + transfusion.secretbox.TAG_LEN { return .None }
+    let plain = std.bytes.Bytes.zeroed(msg.body.len() - NONCE - transfusion.secretbox.TAG_LEN)
+    try {
+        let k = transfusion.keys.phase_key(key, msg.side, msg.phase)
+        transfusion.secretbox.open(k, msg.body[0..NONCE], msg.body[NONCE..], mut plain.slice_mut(0, plain.len()))?
+        .Some(std.bytes.Bytes.into_str(move plain)?)
+    } catch { _ => .None }
+}

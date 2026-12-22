@@ -1,0 +1,134 @@
+/// Transfer codes such as `7-crossover-clockwork`: a mailbox number and a few words.
+///
+/// The number says where to meet; the words are the password. Guessing wrong uses the code up, so a
+/// typed code is checked against the word list before it goes anywhere.
+namespace transfusion.code
+
+/// Edits that still count as a typing mistake rather than another word.
+priv const SLIP: u64 = 2
+
+/// One random word per byte, joined by dashes. Two words are 16 bits: a 1 in 65,536 chance for the
+/// single guess an attacker gets.
+pub fn random_words(random: [u8]) -> str {
+    let out: str = ""
+    for i in 0..random.len() {
+        if i > 0 { out.push("-") }
+        out.push(word_at(i, random[i].to_u64()))
+    }
+    out
+}
+
+priv fn word_at(place: u64, byte: u64) -> str {
+    if place % 2 == 0 { transfusion.words.THREE_SYLLABLE[byte].clone() } else { transfusion.words.TWO_SYLLABLE[byte].clone() }
+}
+
+/// What a person meant by `typed`: spaces for dashes and capitals are forgiven. Codes made up with
+/// `--code` may be case-sensitive, so capitals only fold when every word is then a list word.
+pub fn tidy(typed: str) -> str {
+    let joined = std.text.join(typed.trim().replace("-", " ").split_whitespace(), "-")
+    let lower = joined.ascii_lower_str()
+    if resembles_list(lower) { lower } else { joined }
+}
+
+/// Whether every word is on the list or a slip away from it.
+priv fn resembles_list(code: str) -> bool {
+    let parts = code.split("-")
+    for i in 1..parts.len() {
+        if nearest(i - 1, parts[i]).1 > SLIP { return false }
+    }
+    true
+}
+
+/// The mailbox number in front of a code, or nothing when there is none or no words follow it.
+pub fn nameplate(code: str) -> Option<str> {
+    let parts = code.split("-")
+    if parts.len() < 2 || parts[0].is_empty() || parts[0].len() > 12 || parts[1].is_empty() { return .None }
+    let digits: [u8] = parts[0]
+    for d in digits {
+        if d < '0' || d > '9' { return .None }
+    }
+    .Some(parts[0].clone())
+}
+
+/// A code with a word that is not in the list, and the closest code that is.
+@derive(Eq, Show)
+pub struct Misspelled {
+    pub word: str,
+    pub suggestion: str,
+}
+
+/// The first word that is not on the list where it stands. A code whose words are nothing like the
+/// list was made up by the sender, and gets no suggestion.
+pub fn misspelled(code: str) -> Option<Misspelled> {
+    let parts = code.split("-")
+    let first: Option<str> = .None
+    let fixed: str = if parts.len() > 0 { parts[0].clone() } else { "" }
+    for i in 1..parts.len() {
+        let (near, distance) = nearest(i - 1, parts[i])
+        if distance > SLIP { return .None }
+        if distance > 0 && first is .None { first = .Some(parts[i].clone()) }
+        fixed.push("-")
+        fixed.push(near)
+    }
+    match move first {
+        .Some(word) => .Some(Misspelled { word, suggestion: fixed }),
+        .None => .None,
+    }
+}
+
+/// The list word nearest to `word` for its place, and how many edits away it is.
+priv fn nearest(place: u64, word: str) -> (str, u64) {
+    let best: u64 = std.u64.MAX
+    let at: u64 = 0
+    for i in 0u64..256 {
+        let d = edits(word_at(place, i), word)
+        if d < best {
+            best = d
+            at = i
+        }
+    }
+    (word_at(place, at), best)
+}
+
+/// Levenshtein distance over bytes; words are short ASCII.
+priv fn edits(a: str, b: str) -> u64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    if y.len() > 64 { return y.len() }
+    let row: Vec<u64> = []
+    for j in 0..y.len() + 1 { row.push(j) }
+    for i in 0..x.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let above = row[j + 1]
+            let swap = if x[i] == y[j] { diagonal } else { diagonal + 1 }
+            row[j + 1] = std.num.min(swap, std.num.min(above + 1, row[j] + 1))
+            diagonal = above
+        }
+    }
+    row[y.len()]
+}
+
+test "random words follow the PGP list" {
+    assert random_words(b"\x00\xff\x00") == "adroitness-zulu-adroitness"
+}
+
+test "a code splits into its number" {
+    assert nameplate("7-crossover-clockwork") == .Some("7")
+    assert nameplate("crossover-clockwork") == .None
+    assert nameplate("7") == .None
+    assert nameplate("7-") == .None
+    assert nameplate("x7-crossover") == .None
+}
+
+test "typed codes are forgiven spaces and capitals" {
+    assert tidy("  7 Crossover  Clockwork ") == "7-crossover-clockwork"
+    assert tidy("7-MySecret-Phrase") == "7-MySecret-Phrase"
+}
+
+test "a typo is caught and corrected" {
+    assert misspelled("7-crossover-clockwork") == .None
+    assert misspelled("7-crossover-clokwork") == .Some(Misspelled { word: "clokwork", suggestion: "7-crossover-clockwork" })
+    assert misspelled("7-something-homemade") == .None
+}

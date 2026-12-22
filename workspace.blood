@@ -1,0 +1,6 @@
+Workspace {
+    members: [".", "e2e"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+    ]
+}
