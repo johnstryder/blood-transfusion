@@ -33,7 +33,7 @@ The other person doesn't need this program. It speaks the
 - **Don't use it for sensitive data.** The cryptography follows published designs and matches the
   reference implementation on test vectors, but nobody has audited it. SPAKE2 and the encryption
   layer were written for this project. Blood itself is pre-alpha.
-- It is tested on Linux x86-64. Blood also targets Apple Silicon Macs, but this hasn't been tried there.
+- It is tested on Linux x86-64 and on Apple Silicon Macs. It hasn't been tried anywhere else.
 - The window depends on Rune, which is young too. The version is pinned to one commit.
 
 ## Build
