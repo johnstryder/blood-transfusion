@@ -1,0 +1,13 @@
+name: Net
+on: { push: { branches: [net] } }
+permissions: { contents: read, actions: read }
+jobs:
+  net:
+    strategy: { fail-fast: false, matrix: { me: [macOS, Linux] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: gh run download 51183761544 -n transfuse-ubuntu-24.04 && chmod +x transfuse && pipx install magic-wormhole==0.21.1
+      - run: curl -s https://api.ipify.org; time sh .github/across.sh "${{ matrix.me }}" "${{ github.run_id }}" "${{ github.run_attempt }}"
