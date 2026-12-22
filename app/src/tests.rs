@@ -218,7 +218,8 @@ fn code(w: &mut Window) -> String {
 
 fn enter(w: &mut Window, code: &str) {
     w.click("tab-receive");
-    w.change(|s| s.code = TextEdit::new(code));
+    w.rt.key(rune::KeyEvent { key: rune::Key::Text(code.into()), mods: Default::default() });
+    w.draw();
     w.click("receive");
 }
 

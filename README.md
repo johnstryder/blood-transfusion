@@ -1,5 +1,7 @@
 # Blood Transfusion
 
+[![CI](https://github.com/robzilla1738/blood-transfusion/actions/workflows/ci.yml/badge.svg)](https://github.com/robzilla1738/blood-transfusion/actions/workflows/ci.yml)
+
 Send files from one computer to another with a short code. The transfer, its encryption and the
 command line are written in [Blood](https://blood-lang.org). There is also a small desktop window,
 written in Rust on [Rune](https://github.com/anomalyco/rune), that runs the same program.
@@ -91,7 +93,10 @@ in 65,536. Use `--words 4` for more. `--verify` shows a fingerprint on both side
 
 ## The window
 
-![The window while receiving](app/window.png)
+<p>
+  <img src="app/code.png" width="49%" alt="The sending window, showing a code">
+  <img src="app/window.png" width="49%" alt="The receiving window at 35 percent">
+</p>
 
 Drop files on it, or type a line of text, and it shows the code. Under Receive, type a code and
 choose whether to save what is offered. It has no encryption or networking of its own: it starts
@@ -127,7 +132,9 @@ use `--mailbox` and `--relay`. Both sides need the same mailbox.
 
 ## Limits
 
-- Two computers that are both behind home routers usually go through the relay. There is no hole punching.
+- Two computers that are both behind home routers usually go through the relay. There is no hole
+  punching. The public relay is slow: 20 MB between two data centres took about 30 seconds, with this
+  program and with `wormhole` alike. For large files, use the same network or your own relay.
 - `HTTPS_PROXY` is used to reach the mailbox only. Behind a proxy that blocks other connections, text
   works and files don't.
 - Folders are sent uncompressed. While one is unpacked, the receiver needs twice its size on disk.
@@ -147,7 +154,8 @@ cd app && cargo test -- --include-ignored    the window, and transfers from wind
 The end-to-end tests bring their own mailbox server, relay and hostile sender, also in Blood. They
 cover broken and resumed transfers, wrong codes, a server restart, files past 4 GB (10 GB of free
 disk) and malicious archives. With `--wormhole PATH` they also run every direction against the
-reference client.
+reference client. [CI](.github/workflows/ci.yml) runs all of this on Linux and a Mac, then sends files between
+the two through the public servers.
 
 ## Licence
 

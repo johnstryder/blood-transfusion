@@ -54,7 +54,12 @@ fn name(job: Option<&Job>) -> El {
 fn tab(s: &State, side: Side) -> El {
     let chosen = s.side == side;
     let (key, label) = if side == Side::Send { ("tab-send", "Send") } else { ("tab-receive", "Receive") };
-    pressable(col().gap(5.0), key, label, move |s, _| s.side = side)
+    pressable(col().gap(5.0), key, label, move |s, tx| {
+        s.side = side;
+        if side == Side::Receive {
+            tx.focus("code", false);
+        }
+    })
         .role("tab")
         .a11y_selected(chosen)
         .child(text(label.to_uppercase()).font(ink::CAPS).color(if chosen { white() } else { grey() }))

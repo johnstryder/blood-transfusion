@@ -3,7 +3,8 @@ on: { push: { branches: [film] } }
 permissions: { contents: read }
 jobs:
   mac:
-    runs-on: macos-15
+    strategy: { fail-fast: false, matrix: { os: [macos-26, macos-14] } }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env: { GH_TOKEN: "${{ github.token }}" }
     steps:
@@ -21,11 +22,11 @@ jobs:
           ffmpeg -f avfoundation -list_devices true -i "" 2>&1 | tail -12
           ls -la out
       - uses: actions/upload-artifact@v4
-        with: { name: probe, path: out }
+        with: { name: "probe-${{ matrix.os }}", path: out }
       - run: sh .github/install-blood.sh
       - run: blood pkg fetch && blood build transfusion.main -o transfuse
       - run: cargo build --release --locked
         working-directory: app
       - run: mkdir dist && sh app/bundle.sh dist && tar -cf dist.tar dist
       - uses: actions/upload-artifact@v4
-        with: { name: mac-app, path: dist.tar }
+        with: { name: "app-${{ matrix.os }}", path: dist.tar }
