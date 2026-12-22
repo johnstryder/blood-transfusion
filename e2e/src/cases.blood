@@ -249,7 +249,7 @@ priv fn random_code(mut w: World) needs { Everything } fails { Wrong } {
     w.folder("from")?
     w.noise("from/f", 10)?
     let s = w.start(w.transfuse, ["send", "from/f"], "")?
-    let after = w.hear(s, false, "Waiting", 20).split("transfuse receive ")
+    let after = w.hear(s, false, .Some("Waiting"), 20).split("transfuse receive ")
     let code = if after.len() > 1 { after[1].split("\n")[0].ascii_upper_str().replace("-", " ") } else { "" }
     let r = w.end(w.receiver(false, ["-y"], code)?)?
     expect(w.end(s)?.code == 0 && r.code == 0, "\"$code\" to work")?
@@ -310,7 +310,7 @@ priv fn skipped(mut w: World) needs { Everything } fails { Wrong } {
 
 priv fn alone(mut w: World) needs { Everything } fails { Wrong } {
     let r = w.receiver(false, ["-y"], CODE)?
-    expect(w.hear(r, false, "Nobody is sending", 9).contains("Nobody is sending"), "a hint after a few seconds")?
+    expect(w.hear(r, false, .Some("Nobody is sending"), 9).contains("Nobody is sending"), "a hint after a few seconds")?
 }
 
 priv fn no_server(mut w: World) needs { Everything } fails { Wrong } {
@@ -442,9 +442,11 @@ priv fn World.on_terminal(mut w: World, args: str, answers: Vec<(str, str)>) -> 
     let i = w.start("script", how, "/to")?
     let shown: str = ""
     for a in answers {
-        shown.push(w.hear(i, true, a.0, 20))
+        shown.push(w.hear(i, true, .Some(a.0.clone()), 20))
         w.type_in(i, a.1)?
     }
+    // Hang up only once it is done: on a Mac, `script` passes that on before the last answer.
+    shown.push(w.hear(i, true, .None, 100))
     let rest = w.end(i)?
     shown.push(rest.out)
     w.log.push("--- on that terminal\n${shown.replace("\r", "\n")}\n")
