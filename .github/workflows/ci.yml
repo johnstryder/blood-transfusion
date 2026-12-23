@@ -18,8 +18,6 @@ jobs:
       - run: sh .github/install-blood.sh
       - run: blood pkg fetch && blood check && blood test
       - run: blood build transfusion.main -o transfuse && blood build e2e.main -o transfuse-e2e
-      - uses: actions/upload-artifact@v7
-        with: { name: "transfuse-${{ matrix.os }}", path: transfuse }
       - run: pipx install magic-wormhole==0.21.1
       - run: ./transfuse-e2e run ./transfuse --wormhole "$(command -v wormhole)"
       - uses: actions/cache@v6
@@ -30,19 +28,8 @@ jobs:
       - run: cargo test --locked -- --include-ignored
         if: ${{ !cancelled() }}
         working-directory: app
-
-  # Two computers in different data centres, through the public servers. The first one there waits
-  # for the other, which can take long when Macs are in demand.
-  networks:
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix: { os: [ubuntu-24.04, macos-15] }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-        with: { name: "transfuse-${{ matrix.os }}" }
-      - run: chmod +x transfuse && pipx install magic-wormhole==0.21.1
+      # The two jobs send files to each other through the public servers. The first one here waits
+      # for the other, which can take long when Macs are in demand. It is a step and not a job of
+      # its own so that a run needs only one Mac.
       - run: sh .github/across.sh "${{ runner.os }}" "${{ github.run_id }}" "${{ github.run_attempt }}"
+        timeout-minutes: 45
