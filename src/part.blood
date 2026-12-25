@@ -8,7 +8,7 @@ pub linear struct Part {
     /// Bytes written, and their running checksum.
     priv at: u64,
     priv hash: std.crypto.Sha256,
-    /// Renamed to its final name.
+    /// It has its final name.
     priv moved: bool,
 }
 
@@ -21,6 +21,11 @@ pub fn Part.open(target: str, len: u64, resume: bool) -> Part needs { std.sys.Fs
     match move opened {
         .Err(e) => fail transfusion.file_stop(what, e),
         .Ok(fd) => {
+            if already_saved(fd, target, path) {
+                std.sys.close_quiet(move fd)
+                try { std.sys.Fs.remove(path)? } catch { e => fail transfusion.file_stop(what, e) }
+                return Part.open(target, len, resume)?
+            }
             let hash = std.crypto.Sha256.new()
             let ready = try prepare(fd, what, len, resume, mut hash)
             match ready {
@@ -32,6 +37,27 @@ pub fn Part.open(target: str, len: u64, resume: bool) -> Part needs { std.sys.Fs
             }
         },
     }
+}
+
+/// Whether the part is a second name for a file in the same folder. `keep_file` leaves it like that
+/// when it is stopped halfway, and writing to the part would then change the saved file.
+priv fn already_saved(fd: std.os.Fd, target: str, path: str) -> bool needs { std.sys.Fs } {
+    let found: Result<bool, std.sys.IoError> = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.len == 0 { return false }
+        // Another transfer may be saving it right now: `prepare` says so.
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) && e.kind is .WouldBlock { return false }
+        let .Some(id) = st.file_id() else { return false }
+        let folder = target[0..if std.bytes.rfind_byte(target, '/') is .Some(at) { at + 1 } else { 0 }]
+        let listing = std.sys.Fs.list_lossless(if folder == "" { "." } else { folder.clone() })?
+        for entry in listing.entries {
+            let other = "$folder${entry.name}"
+            if other == path { continue }
+            if (try std.sys.Fs.stat(other)).ok() is .Some(o) && o.file_id() == .Some(id) { return true }
+        }
+        false
+    }
+    found.ok() ?? false
 }
 
 priv fn prepare(fd: std.os.Fd, what: str, len: u64, resume: bool, mut hash: std.crypto.Sha256) -> u64

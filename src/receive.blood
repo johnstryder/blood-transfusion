@@ -239,13 +239,23 @@ priv fn free_name(target: Target) -> str needs { std.sys.Fs } fails { transfusio
 }
 
 priv fn keep_file(target: Target, mut part: Part) -> str needs { std.sys.Fs } fails { transfusion.Stop } {
-    let to = free_name(target)?
-    try {
-        std.sys.Fs.sync(part.fd, .Ordered)?
-        std.sys.Fs.rename(part.path, to)?
-    } catch { e => fail transfusion.file_stop("Cannot save ${transfusion.text.shown(to)}", e) }
-    part.moved = true
-    to
+    try { std.sys.Fs.sync(part.fd, .Ordered)? } catch {
+        e => fail transfusion.file_stop("Cannot save ${transfusion.text.shown(target.path)}", e),
+    }
+    loop {
+        let to = free_name(target)?
+        // A link fails if another program has just taken the name. A rename would replace its file.
+        let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(part.path), std.path.OsPath.from_str(to))
+        if linked is .Err(e) && e.kind is .Exists { continue }
+        if linked is .Ok(_) { let _ = try std.sys.Fs.remove(part.path) } else {
+            // Not every disk has hard links.
+            try { std.sys.Fs.rename(part.path, to)? } catch {
+                e => fail transfusion.file_stop("Cannot save ${transfusion.text.shown(to)}", e),
+            }
+        }
+        part.moved = true
+        return to
+    }
 }
 
 /// Unpacks into a private folder first, so a failure never leaves half a folder under the real name.

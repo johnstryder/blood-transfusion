@@ -1,0 +1,113 @@
+/// Saving a received file while other programs use the same folder.
+namespace transfusion.receive
+
+/// Someone saves their own notes.txt while the received one is being flushed.
+priv layer SavedInFlush: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        std.sys.Fs.write("notes.txt", b"mine")?
+    }
+    ..
+}
+
+/// Someone saves their own notes.txt after that name was found to be free.
+priv layer SavedAfterLook: std.sys.Fs needs { std.sys.Fs } {
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        let taken = std.sys.Fs.exists(path)?
+        if path == "notes.txt" && !taken { std.sys.Fs.write(path, b"mine")? }
+        taken
+    }
+    ..
+}
+
+/// A disk without hard links, such as FAT.
+priv layer NoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(_from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to.display_safe())
+    }
+    ..
+}
+
+/// The program is stopped before the part's name is removed.
+priv layer StoppedHalfway: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, path) }
+    ..
+}
+
+/// What `accept` and `fetch` do with a file, without the network.
+priv fn save(target: Target) -> str needs { std.sys.Fs, transfusion.Console } fails { transfusion.Stop } {
+    let part = Part.open(target.path, 6, true)?
+    let result: Result<str, transfusion.Stop> = try {
+        part.append("theirs")?
+        keep_file(target, mut part)?
+    }
+    Part.close(move part, result is .Err(_))
+    match result {
+        .Ok(to) => to,
+        .Err(s) => fail transfusion.stop(s.cause, s.message.clone()),
+    }
+}
+
+priv fn holds(path: str, content: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok() == .Some(content.clone())
+}
+
+priv fn part_is_gone() -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists("notes.txt.transfusion-part")).ok() == .Some(false)
+}
+
+test "a received file takes the free name and leaves no part" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, transfusion.Voice.Person } {
+        assert save(Target { path: "notes.txt", exact: false })? == "notes.txt"
+        assert holds("notes.txt", "theirs") && part_is_gone()
+    }
+}
+
+test "a file saved during the flush is not overwritten" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, transfusion.Voice.Person } {
+        let to = provide { SavedInFlush() } { save(Target { path: "notes.txt", exact: false })? }
+        assert to == "notes-2.txt"
+        assert holds("notes.txt", "mine") && holds("notes-2.txt", "theirs") && part_is_gone()
+    }
+}
+
+test "a file saved just after its name was free is not overwritten" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, transfusion.Voice.Person } {
+        let to = provide { SavedAfterLook() } { save(Target { path: "notes.txt", exact: false })? }
+        assert to == "notes-2.txt"
+        assert holds("notes.txt", "mine") && holds("notes-2.txt", "theirs") && part_is_gone()
+    }
+}
+
+test "a chosen name that was just taken is refused, and the part stays" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, transfusion.Voice.Person } {
+        let saved = provide { SavedAfterLook() } { try save(Target { path: "notes.txt", exact: true }) }
+        assert saved is .Err(_)
+        assert holds("notes.txt", "mine") && holds("notes.txt.transfusion-part", "theirs")
+    }
+}
+
+test "a disk without hard links still gets the file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, transfusion.Voice.Person } {
+        let to = provide { NoLinks() } { save(Target { path: "notes.txt", exact: false })? }
+        assert to == "notes.txt" && holds("notes.txt", "theirs") && part_is_gone()
+    }
+}
+
+test "a part left behind by a finished transfer never changes the saved file" {
+    for (folder, resume) in [("", true), ("", false), ("in/", true), ("in/", false)] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, transfusion.Voice.Person } {
+            std.sys.Fs.make_dir_all("in")?
+            let target = Target { path: "${folder}notes.txt", exact: false }
+            let first = provide { StoppedHalfway() } { save(target)? }
+            assert first == target.path && holds("${first}.transfusion-part", "theirs")
+            std.sys.Fs.rename(first, "${folder}renamed.txt")?
+            let part = Part.open(target.path, 9, resume)?
+            let at = part.at
+            let wrote = try part.append("different")
+            Part.close(move part, true)
+            assert at == 0 && wrote is .Ok(_)
+            assert holds("${folder}renamed.txt", "theirs") && holds("${first}.transfusion-part", "different")
+        }
+    }
+}
